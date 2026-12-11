@@ -5,7 +5,8 @@ use super::physarum::{rand01, wrap};
 
 /// Capacité de la population (emplacements).
 pub const CAPACITY: u32 = 1 << 20;
-/// Énergie d'une bactérie ensemencée.
+/// Énergie d'une bactérie ensemencée (lue par bacteria.wgsl, passe des naissances).
+#[allow(dead_code)]
 pub const SEED_ENERGY: f32 = 0.5;
 /// Gain de la chimiotaxie : une hausse de nutriment de 1/CHEMO_GAIN par pas suffit à freiner la culbute.
 pub const CHEMO_GAIN: f32 = 50.0;
@@ -19,9 +20,13 @@ pub const AFFINITY: u32 = 2;
 pub const DIVISION: u32 = 3;
 pub const RESISTANCE: u32 = 4;
 pub const HUE: u32 = 5;
+/// Lu à l'étape 7 (les traces de Physarum guideront les bactéries coopératives).
+#[allow(dead_code)]
 pub const COOPERATION: u32 = 6;
 pub const EFFICIENCY: u32 = 7;
 
+// Référence de la passe des naissances de bacteria.wgsl, vérifiée par `cargo test` seulement.
+#[cfg_attr(not(test), allow(dead_code))]
 /// Génome des bactéries ensemencées : valeurs moyennes (8) partout, sauf la teinte, tirée au hasard.
 pub const DEFAULT_GENOME: u32 = 0x8888_8888;
 
@@ -29,6 +34,8 @@ pub fn gene(genome: u32, index: u32) -> u32 {
     (genome >> (4 * index)) & 0xF
 }
 
+// Référence de bacteria.wgsl (naissances), vérifiée par `cargo test` seulement.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn with_gene(genome: u32, index: u32, value: u32) -> u32 {
     let shift = 4 * index;
     (genome & !(0xF << shift)) | ((value & 0xF) << shift)
@@ -70,6 +77,9 @@ pub fn traits(genome: u32) -> Traits {
     }
 }
 
+// Référence de la mutation de bacteria.wgsl, vérifiée par `cargo test` seulement : le self-test
+// compare la mise à jour, pas les naissances (leur ordre d'attribution des emplacements varie).
+#[cfg_attr(not(test), allow(dead_code))]
 /// Mutation à la division : pour chaque gène, deux tirages ; avec la probabilité `rate`, le gène
 /// gagne ou perd une unité (borné à 0..15).
 pub fn mutate(genome: u32, rate: f32, state: &mut u32) -> u32 {
@@ -116,7 +126,6 @@ pub enum Fate {
 pub struct BacteriaParams {
     /// Énergie perdue par cellule parcourue.
     pub move_cost: f32,
-    pub mutation: f32,
 }
 
 /// Un tick : culbute éventuelle, déplacement torique, nutrition, issue. `nutrient` et `toxin` sont lus
@@ -165,6 +174,8 @@ pub fn step_bacterium(
     (next, fate, eaten)
 }
 
+// Modèle CPU de la liste libre, vérifié par `cargo test` ; le self-test contrôle ses invariants sur GPU.
+#[cfg_attr(not(test), allow(dead_code))]
 /// Simulation CPU de la liste libre du GPU : les morts empilent dans la passe de mise à jour, les
 /// naissances dépilent dans une passe distincte, sans course.
 #[derive(Clone, Debug)]
@@ -174,6 +185,7 @@ pub struct Pool {
     pub high_water: u32,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl Pool {
     /// Pile initiale décroissante : les premiers emplacements dépilés sont les plus bas, ce qui garde
     /// le plus haut emplacement utilisé (borne du dispatch) proche de la population.
@@ -214,10 +226,7 @@ impl Pool {
 mod tests {
     use super::*;
 
-    const PARAMS: BacteriaParams = BacteriaParams {
-        move_cost: 0.01,
-        mutation: 0.0,
-    };
+    const PARAMS: BacteriaParams = BacteriaParams { move_cost: 0.01 };
 
     fn bacterium(genome: u32, energy: f32) -> Bacterium {
         Bacterium {

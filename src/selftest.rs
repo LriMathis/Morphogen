@@ -8,6 +8,8 @@
 //! 6. bloom : scène uniforme, niveau 0 attendu après descente et remontée (`optics::bloom_of_uniform`) ;
 //! 7. chimie et pinceaux : nutriment et toxine non uniformes, pinceaux 0, 2, 3, 4 sur le milieu, gomme sur
 //!    les traces, GPU contre `step_full` et `apply_brush` ;
+//! 9. bactéries : un tick de 4096 bactéries (mouvement, nutrition, toxine, issues, consommation) contre
+//!    `step_bacterium`, puis 200 ticks avec ensemencement et divisions : la liste libre reste cohérente ;
 //! 8. reproductibilité : une expérience jouée depuis ses réglages puis depuis son preset relu donne le même
 //!    état au bit près, et une autre graine donne un autre état.
 //!
@@ -20,12 +22,18 @@ use crate::gpu::context::{Gpu, create_instance};
 use crate::gpu::profiler::Profiler;
 use crate::render::post::{Microscope, optics};
 use crate::sim::medium::gpu::{InitMode, Medium};
-use crate::sim::medium::gray_scott::{Fields, FieldsMut, apply_brush, feed_trail, step_full};
+use crate::sim::medium::gray_scott::{
+    Fields, FieldsMut, apply_brush, consume, feed_trail, step_full,
+};
 use crate::sim::medium::patterns::{
     CHEM_INIT_MODE, MIN_ALIVE_B, SELF_TEST_SIZE, SELF_TEST_STEPS, self_test_chem_pattern,
     self_test_params, self_test_pattern,
 };
 use crate::sim::microbes::agents::{Agents, Trail};
+use crate::sim::microbes::bacteria::{
+    BacteriaParams, Bacterium, CAPACITY, CONSUME_SCALE, Fate, step_bacterium,
+};
+use crate::sim::microbes::bacteria_gpu::Bacteria;
 use crate::sim::microbes::physarum::{
     JONES, cell, diffuse_decay, in_seed_range, perceived, rand01, step_agent, to_fixed, wrap,
 };
@@ -105,6 +113,7 @@ fn run_inner() -> Result<bool, String> {
         0.0,
         false,
         None,
+        false,
     )?;
     let alive = exact.max_b > MIN_ALIVE_B;
     let formula_ok = exact.max_error < TOLERANCE_F32 && alive;
@@ -122,7 +131,15 @@ fn run_inner() -> Result<bool, String> {
         n = SELF_TEST_SIZE,
     );
 
-    let display = compare(&gpu, wgpu::TextureFormat::Rgba16Float, 1, 0.0, false, None)?;
+    let display = compare(
+        &gpu,
+        wgpu::TextureFormat::Rgba16Float,
+        1,
+        0.0,
+        false,
+        None,
+        false,
+    )?;
     let display_ok = display.max_error < TOLERANCE_F16;
     println!(
         "[{}] chemin d'affichage (f16, 1 pas) : écart max {:.3e} (tolérance {TOLERANCE_F16:.0e})",
@@ -137,6 +154,7 @@ fn run_inner() -> Result<bool, String> {
         TEST_FEED,
         false,
         None,
+        false,
     )?;
     let fed_ok = fed.max_error < TOLERANCE_F32;
     let chemistry = compare(
@@ -146,6 +164,7 @@ fn run_inner() -> Result<bool, String> {
         0.0,
         true,
         None,
+        false,
     )?;
     let chemistry_ok = chemistry.max_error < TOLERANCE_F32;
     println!(
@@ -158,6 +177,22 @@ fn run_inner() -> Result<bool, String> {
         "[{}] apport des traces à B (f32, {FEED_STEPS} pas, trail_feed {TEST_FEED}) : écart max {:.3e} (tolérance {TOLERANCE_F32:.0e})",
         verdict(fed_ok),
         fed.max_error,
+    );
+
+    let eaten = compare(
+        &gpu,
+        wgpu::TextureFormat::Rgba32Float,
+        FEED_STEPS,
+        0.0,
+        true,
+        None,
+        true,
+    )?;
+    let eaten_ok = eaten.max_error < TOLERANCE_F32;
+    println!(
+        "[{}] nutriment consommé par les bactéries (f32, {FEED_STEPS} pas) : écart max {:.3e} (tolérance {TOLERANCE_F32:.0e})",
+        verdict(eaten_ok),
+        eaten.max_error,
     );
 
     let mut brushes_ok = true;
@@ -174,6 +209,7 @@ fn run_inner() -> Result<bool, String> {
             0.0,
             true,
             Some(mode),
+            false,
         )?;
         let ok = outcome.max_error < TOLERANCE_F32;
         brushes_ok &= ok;
@@ -264,7 +300,49 @@ fn run_inner() -> Result<bool, String> {
         },
     );
 
-    let passed = formula_ok
+    let tick = compare_bacteria_tick(&gpu)?;
+    let tick_ok = tick.max_error < TOLERANCE_AGENTS
+        && tick.fates_differing == 0
+        && tick.consumed_gpu == tick.consumed_cpu;
+    println!(
+        "[{}] bactéries, un tick ({BACTERIA_TEST_COUNT}) : écart max position/énergie {:.3e} (tolérance \
+         {TOLERANCE_AGENTS:.0e}), {} morte(s), {} division(s), {} issue(s) différente(s), nutriment consommé \
+         GPU {} / CPU {}",
+        verdict(tick_ok),
+        tick.max_error,
+        tick.deaths,
+        tick.divisions,
+        tick.fates_differing,
+        tick.consumed_gpu,
+        tick.consumed_cpu,
+    );
+    let pool = compare_bacteria_pool(&gpu)?;
+    // La pile ressert d'abord les emplacements libérés : un emplacement neuf n'est pris que lorsque tous les
+    // emplacements déjà servis sont occupés. Un plus haut emplacement au-delà du nombre de semées prouve donc
+    // que la population l'a dépassé : des divisions ont eu lieu.
+    let pool_ok = pool.problems.is_empty() && pool.alive > 0 && pool.high_water > pool.seeded;
+    println!(
+        "[{}] bactéries, {POOL_TICKS} ticks : {} vivantes, {} semées, plus haut emplacement {} (divisions {}){}",
+        verdict(pool_ok),
+        pool.alive,
+        pool.seeded,
+        pool.high_water,
+        if pool.high_water > pool.seeded {
+            "prouvées"
+        } else {
+            "ABSENTES"
+        },
+        if pool.problems.is_empty() {
+            ", liste libre cohérente".to_string()
+        } else {
+            format!(", INCOHÉRENT : {}", pool.problems.join(" ; "))
+        },
+    );
+
+    let passed = tick_ok
+        && pool_ok
+        && eaten_ok
+        && formula_ok
         && display_ok
         && fed_ok
         && chemistry_ok
@@ -294,6 +372,7 @@ fn compare(
     feed: f32,
     chem: bool,
     brush: Option<u32>,
+    consumption: bool,
 ) -> Result<Outcome, String> {
     let n = SELF_TEST_SIZE;
     let size = n as u32;
@@ -329,6 +408,14 @@ fn compare(
     };
     gpu.queue
         .write_buffer(&trail.map, 0, bytemuck::cast_slice(&trail_values));
+    // Nutriment mangé par des bactéries fictives : retranché de R à chaque pas (`consume`).
+    let consumed: Vec<u32> = if consumption {
+        noise(n * n, 41, 200.0).iter().map(|v| *v as u32).collect()
+    } else {
+        vec![0; n * n]
+    };
+    gpu.queue
+        .write_buffer(&trail.consumed, 0, bytemuck::cast_slice(&consumed));
     let mut medium = Medium::with_format(&gpu.device, size, format, &world, &trail);
 
     let bytes_per_row = size * texel_bytes;
@@ -386,6 +473,7 @@ fn compare(
             &params,
         );
         feed_trail(&mut nb, &trail_values, params.dt, feed);
+        consume(&mut nr, &consumed, CONSUME_SCALE, 1);
         if let Some(mode) = brush {
             for y in 0..n {
                 for x in 0..n {
@@ -930,5 +1018,225 @@ fn compare_replay(gpu: &Gpu) -> Result<ReplayOutcome, String> {
     Ok(ReplayOutcome {
         identical: first == second,
         other_seed_differs: first != other,
+    })
+}
+
+const BACTERIA_TEST_COUNT: usize = 4096;
+const POOL_SIZE: u32 = 256;
+const POOL_TICKS: u32 = 200;
+const POOL_SEED_TICKS: u32 = 20;
+const POOL_SEED_PER_TICK: u32 = 512;
+
+struct BacteriaTickOutcome {
+    max_error: f32,
+    fates_differing: usize,
+    deaths: usize,
+    divisions: usize,
+    consumed_gpu: u64,
+    consumed_cpu: u64,
+}
+
+/// Un tick de mise à jour sur le motif de chimie (gradient de nutriment, carré de toxine), contre la référence.
+fn compare_bacteria_tick(gpu: &Gpu) -> Result<BacteriaTickOutcome, String> {
+    let n = SELF_TEST_SIZE;
+    let size = n as u32;
+    let params = BacteriaParams { move_cost: 0.01 };
+    let mut world = World::new(&gpu.device);
+    {
+        let w = world.edit();
+        w.set_medium(&self_test_params());
+        w.init_mode = CHEM_INIT_MODE;
+        w.bact_move_cost = params.move_cost;
+    }
+    world.upload(&gpu.queue);
+    let trail = Trail::new(&gpu.device, size);
+    let mut medium = Medium::new(&gpu.device, size, &world, &trail);
+    let mut bacteria = Bacteria::new(&gpu.device, &world, &medium, &trail);
+
+    let count = BACTERIA_TEST_COUNT;
+    let xs = noise(count, 31, size as f32);
+    let ys = noise(count, 32, size as f32);
+    let angles = noise(count, 33, std::f32::consts::TAU);
+    let energies = noise(count, 34, 3.5);
+    // Mémoire du nutriment : pour la moitié des bactéries, juste sous le nutriment de leur cellule, là où la
+    // chimiotaxie module la culbute (hors de cette zone de 1/CHEMO_GAIN, son facteur sature à 0 ou 1).
+    let [_, _, r_field, _] = self_test_chem_pattern(n);
+    let small = noise(count, 35, 0.03);
+    let wide = noise(count, 37, 1.6);
+    let memories: Vec<f32> = (0..count)
+        .map(|i| {
+            if i % 2 == 0 {
+                let (cx, cy) = cell(xs[i], ys[i], size);
+                r_field[(cy * size + cx) as usize] - small[i]
+            } else {
+                wide[i]
+            }
+        })
+        .collect();
+    let mut genome_state = 36u32;
+    let population: Vec<Bacterium> = (0..count)
+        .map(|i| Bacterium {
+            pos: [xs[i], ys[i]],
+            angle: angles[i],
+            energy: energies[i],
+            genome: (rand01(&mut genome_state) * 4_294_967_000.0) as u32,
+            memory: memories[i],
+        })
+        .collect();
+    let rngs: Vec<u32> = (0..count as u32)
+        .map(|i| i.wrapping_mul(2_654_435_761) ^ 77)
+        .collect();
+    bacteria.upload(&gpu.queue, &population, &rngs);
+
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    medium.encode(&mut encoder, 0, None); // motif de chimie
+    bacteria.encode_update_only(&mut encoder, medium.current);
+    gpu.queue.submit([encoder.finish()]);
+
+    let state = read_buffer(gpu, &bacteria.state)?;
+    let state: &[[f32; 4]] = bytemuck::cast_slice(&state);
+    let genes = read_buffer(gpu, &bacteria.genes)?;
+    let genes: &[[u32; 4]] = bytemuck::cast_slice(&genes);
+    let counters = read_buffer(gpu, &bacteria.counters)?;
+    let counters: &[u32] = bytemuck::cast_slice(&counters);
+    let divide = read_buffer(gpu, &bacteria.divide_list)?;
+    let divide: &[u32] = bytemuck::cast_slice(&divide);
+    let divided: std::collections::HashSet<u32> =
+        divide[..counters[2] as usize].iter().copied().collect();
+    let consumed = read_buffer(gpu, &trail.consumed)?;
+    let consumed_gpu: u64 = bytemuck::cast_slice::<u8, u32>(&consumed)
+        .iter()
+        .map(|&v| u64::from(v))
+        .sum();
+
+    let [_, _, r, g] = self_test_chem_pattern(n);
+    let torus = |a: f32, b: f32| {
+        let d = wrap(a - b, size as f32);
+        d.min(size as f32 - d)
+    };
+    let mut outcome = BacteriaTickOutcome {
+        max_error: 0.0,
+        fates_differing: 0,
+        deaths: 0,
+        divisions: 0,
+        consumed_gpu,
+        consumed_cpu: 0,
+    };
+    for (i, b) in population.iter().enumerate() {
+        let (cx, cy) = cell(b.pos[0], b.pos[1], size);
+        let c = (cy * size + cx) as usize;
+        let mut rng = rngs[i];
+        let (next, fate, eaten) = step_bacterium(b, r[c], g[c], &params, size, &mut rng);
+        outcome.consumed_cpu += u64::from((eaten * CONSUME_SCALE + 0.5) as u32);
+        let gpu_fate = if genes[i][3] == 0 {
+            Fate::Die
+        } else if divided.contains(&(i as u32)) {
+            Fate::Divide
+        } else {
+            Fate::Live
+        };
+        match fate {
+            Fate::Die => outcome.deaths += 1,
+            Fate::Divide => outcome.divisions += 1,
+            Fate::Live => {}
+        }
+        if gpu_fate != fate {
+            outcome.fates_differing += 1;
+            continue;
+        }
+        if fate != Fate::Die {
+            let s = state[i];
+            outcome.max_error = outcome
+                .max_error
+                .max(torus(s[0], next.pos[0]))
+                .max(torus(s[1], next.pos[1]))
+                .max((s[3] - next.energy).abs());
+        }
+    }
+    Ok(outcome)
+}
+
+struct PoolOutcome {
+    alive: u32,
+    seeded: u32,
+    high_water: u32,
+    problems: Vec<String>,
+}
+
+/// 200 ticks complets (mise à jour, naissances, arguments indirects) avec ensemencement au début :
+/// vivants + libres = capacité, aucun doublon ni emplacement à la fois vivant et libre.
+fn compare_bacteria_pool(gpu: &Gpu) -> Result<PoolOutcome, String> {
+    let mut world = World::new(&gpu.device);
+    {
+        let w = world.edit();
+        w.set_medium(&self_test_params());
+        w.init_mode = InitMode::RandomSeeds as u32;
+        w.seed = 4;
+        w.substeps = 4;
+        w.bact_mutation = 0.05;
+        w.bact_move_cost = 0.01;
+        [w.brush_x, w.brush_y, w.brush_radius] = [128.0, 128.0, 30.0];
+    }
+    let trail = Trail::new(&gpu.device, POOL_SIZE);
+    let mut medium = Medium::new(&gpu.device, POOL_SIZE, &world, &trail);
+    let mut bacteria = Bacteria::new(&gpu.device, &world, &medium, &trail);
+    for tick in 0..POOL_TICKS {
+        {
+            let w = world.edit();
+            w.bact_seed_count = if tick < POOL_SEED_TICKS {
+                POOL_SEED_PER_TICK
+            } else {
+                0
+            };
+            w.bact_seed_salt = tick + 1;
+        }
+        world.upload(&gpu.queue);
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        trail.clear_bacteria(&mut encoder);
+        bacteria.encode(&mut encoder, medium.current, None);
+        medium.encode(&mut encoder, 4, None);
+        gpu.queue.submit([encoder.finish()]);
+    }
+    let counters = read_buffer(gpu, &bacteria.counters)?;
+    let counters: &[u32] = bytemuck::cast_slice(&counters);
+    let (alive, top, high_water) = (counters[0], counters[1] as i32, counters[3]);
+    let genes = read_buffer(gpu, &bacteria.genes)?;
+    let genes: &[[u32; 4]] = bytemuck::cast_slice(&genes);
+    let free = read_buffer(gpu, &bacteria.free_list)?;
+    let free: &[u32] = bytemuck::cast_slice(&free);
+
+    let mut problems = Vec::new();
+    let living = genes.iter().filter(|g| g[3] == 1).count() as u32;
+    if living != alive {
+        problems.push(format!("compteur {alive} pour {living} vivantes"));
+    }
+    if top < 0 || top as u32 + alive != CAPACITY {
+        problems.push(format!(
+            "libres {top} + vivantes {alive} ≠ capacité {CAPACITY}"
+        ));
+    }
+    let free_slots = &free[..top.max(0) as usize];
+    let mut seen = vec![false; CAPACITY as usize];
+    for &slot in free_slots {
+        if slot >= CAPACITY || seen[slot as usize] {
+            problems.push(format!(
+                "emplacement {slot} en double ou invalide dans la liste libre"
+            ));
+            break;
+        }
+        seen[slot as usize] = true;
+        if genes[slot as usize][3] == 1 {
+            problems.push(format!("emplacement {slot} à la fois vivant et libre"));
+            break;
+        }
+    }
+    if genes[high_water as usize..].iter().any(|g| g[3] == 1) {
+        problems.push("vivante au-delà du plus haut emplacement".to_string());
+    }
+    Ok(PoolOutcome {
+        alive,
+        seeded: POOL_SEED_TICKS * POOL_SEED_PER_TICK,
+        high_water,
+        problems,
     })
 }
