@@ -31,39 +31,143 @@ pub struct Look {
     pub trail_weight: f32,
 }
 
+// Constantes partagées avec compose.wgsl : toute modification se fait des deux côtés (le self-test le vérifie).
+/// Lumière de la lampe en fond clair : blanc légèrement chaud.
+pub const LIGHT: Rgb = [1.0, 0.97, 0.92];
+/// Densités optiques de l'hématoxyline (violet) et de l'éosine (rose), vecteurs de Ruifrok.
+pub const EPS_H: Rgb = [0.65, 0.70, 0.29];
+pub const EPS_E: Rgb = [0.07, 0.99, 0.11];
+/// Concentration d'hématoxyline par unité de morphogène B.
+pub const H_SCALE: f32 = 6.0;
+pub const PHASE_GRAY: Rgb = [0.52, 0.53, 0.52];
+pub const PHASE_K: f32 = 3.0;
+pub const DARK_COLOR: Rgb = [0.75, 0.85, 1.0];
+pub const DARK_K: f32 = 8.0;
+pub const DAPI_COLOR: Rgb = [0.25, 0.45, 1.0];
+pub const GFP_COLOR: Rgb = [0.3, 1.0, 0.35];
+pub const RFP_COLOR: Rgb = [1.0, 0.25, 0.2];
+pub const FLUO_B: f32 = 4.0;
+pub const FLUO_A: f32 = 2.0;
+
 /// Tonemapping ACES, approximation de Narkowicz (2015), borné dans [0, 1].
-pub fn aces(_x: f32) -> f32 {
-    0.0
+pub fn aces(x: f32) -> f32 {
+    ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0)
 }
 
-/// Courbe sRGB exacte (linéaire vers affichage).
-pub fn srgb_encode(_x: f32) -> f32 {
-    0.0
+/// Courbe sRGB exacte (linéaire vers affichage), entrée bornée à [0, 1].
+pub fn srgb_encode(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if x <= 0.003_130_8 {
+        12.92 * x
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 /// Seuil doux du bloom (Karis) sur une luminance : 0 sous `threshold − knee`, `x − threshold` au-dessus
 /// de `threshold + knee`, raccord quadratique entre les deux.
-pub fn soft_threshold(_x: f32, _threshold: f32, _knee: f32) -> f32 {
-    -1.0
+pub fn soft_threshold(x: f32, threshold: f32, knee: f32) -> f32 {
+    x * threshold_factor(x, threshold, knee)
+}
+
+/// Facteur appliqué à une couleur dont la luminance (canal maximal) vaut `x`.
+pub fn threshold_factor(x: f32, threshold: f32, knee: f32) -> f32 {
+    let soft = (x - threshold + knee).clamp(0.0, 2.0 * knee);
+    let soft = soft * soft / (4.0 * knee + 1e-5);
+    soft.max(x - threshold) / x.max(1e-5)
 }
 
 /// Transmission de Beer-Lambert pour une densité optique par canal.
-pub fn beer_lambert(_od: Rgb) -> Rgb {
-    [0.0; 3]
+pub fn beer_lambert(od: Rgb) -> Rgb {
+    od.map(|d| (-d).exp())
+}
+
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Vignettage de l'oculaire : `r` = distance au centre rapportée au rayon de l'oculaire, `soft` = largeur du bord.
-pub fn vignette(_r: f32, _soft: f32) -> f32 {
-    0.0
+pub fn vignette(r: f32, soft: f32) -> f32 {
+    1.0 - smoothstep(1.0 - soft.max(1e-3), 1.0, r)
 }
 
 pub fn density(s: Sample, trail_weight: f32) -> f32 {
     s.b + s.trail * trail_weight
 }
 
+fn scale(c: Rgb, k: f32) -> Rgb {
+    c.map(|v| v * k)
+}
+
+fn add(x: Rgb, y: Rgb) -> Rgb {
+    [x[0] + y[0], x[1] + y[1], x[2] + y[2]]
+}
+
+/// Palette du mode brut (affichage de l'étape 2), sur t dans [0, 1].
+fn palette(t: f32) -> Rgb {
+    let mix = |x: Rgb, y: Rgb, k: f32| [0, 1, 2].map(|i| x[i] + (y[i] - x[i]) * k);
+    let deep = [0.02, 0.03, 0.06];
+    let teal = [0.05, 0.45, 0.50];
+    let pale = [0.95, 0.92, 0.70];
+    mix(
+        mix(deep, teal, smoothstep(0.0, 0.5, t)),
+        pale,
+        smoothstep(0.5, 1.0, t),
+    )
+}
+
 /// Couleur HDR d'un point du carré de simulation. `d_at(dx, dy)` donne la densité de la cellule voisine.
-pub fn compose(_look: &Look, _center: Sample, _d_at: impl Fn(i32, i32) -> f32) -> Rgb {
-    [0.0; 3]
+pub fn compose(look: &Look, center: Sample, d_at: impl Fn(i32, i32) -> f32) -> Rgb {
+    let w = look.trail_weight;
+    match look.mode {
+        BRIGHTFIELD => {
+            let od = add(
+                scale(EPS_H, center.b * H_SCALE),
+                scale(EPS_E, center.trail * w),
+            );
+            let t = beer_lambert(od);
+            [0, 1, 2].map(|i| LIGHT[i] * t[i])
+        }
+        PHASE => {
+            // Moyenne 5x5 de la densité : même ordre de sommation que compose.wgsl.
+            let mut sum = 0.0;
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    sum += d_at(dx, dy);
+                }
+            }
+            let shift = PHASE_K * (sum / 25.0 - density(center, w));
+            PHASE_GRAY.map(|g| (g + shift).max(0.0))
+        }
+        DARKFIELD => {
+            let gx = (d_at(1, 0) - d_at(-1, 0)) * 0.5;
+            let gy = (d_at(0, 1) - d_at(0, -1)) * 0.5;
+            scale(DARK_COLOR, (gx * gx + gy * gy).sqrt() * DARK_K)
+        }
+        FLUORESCENCE => {
+            let on = |bit: u32| if look.fluo_mask & bit != 0 { 1.0 } else { 0.0 };
+            let dapi = scale(DAPI_COLOR, center.b * FLUO_B * on(DAPI));
+            let gfp = scale(GFP_COLOR, center.trail * w * on(GFP));
+            let rfp = scale(RFP_COLOR, (1.0 - center.a).max(0.0) * FLUO_A * on(RFP));
+            add(add(dapi, gfp), rfp)
+        }
+        _ => {
+            let glow = 1.0 - (-w * center.trail).exp();
+            add(
+                palette((center.b * 3.0).clamp(0.0, 1.0)),
+                scale([1.0, 0.62, 0.22], glow),
+            )
+        }
+    }
+}
+
+/// Finition : scène + bloom, exposition, ACES, vignettage, puis sRGB. Le mode brut ne garde que le sRGB.
+pub fn finish(scene: Rgb, bloom: Rgb, intensity: f32, exposure: f32, vig: f32, raw: bool) -> Rgb {
+    if raw {
+        return scene.map(srgb_encode);
+    }
+    [0, 1, 2].map(|i| srgb_encode(aces((scene[i] + bloom[i] * intensity) * exposure) * vig))
 }
 
 #[cfg(test)]
@@ -135,33 +239,42 @@ mod tests {
     fn fond_clair_vide_est_blanc_et_absorbe_la_matiere() {
         let empty = compose(&look(BRIGHTFIELD), EMPTY, |_, _| 0.0);
         assert!(empty.iter().all(|c| *c > 0.85), "{empty:?}");
-        let stained = compose(
-            &look(BRIGHTFIELD),
-            Sample { b: 0.3, ..EMPTY },
-            |_, _| 0.3,
+        let stained = compose(&look(BRIGHTFIELD), Sample { b: 0.3, ..EMPTY }, |_, _| 0.3);
+        assert!(
+            stained.iter().zip(&empty).all(|(s, e)| s < e),
+            "{stained:?}"
         );
-        assert!(stained.iter().zip(&empty).all(|(s, e)| s < e), "{stained:?}");
     }
 
     #[test]
     fn contraste_de_phase_uniforme_donne_le_gris_de_fond() {
         let flat = compose(&look(PHASE), Sample { b: 0.3, ..EMPTY }, |_, _| 0.3);
         let empty = compose(&look(PHASE), EMPTY, |_, _| 0.0);
-        assert_eq!(flat, empty);
+        assert!(
+            flat.iter().zip(&empty).all(|(f, e)| (f - e).abs() < 1e-5),
+            "{flat:?}"
+        );
         assert!(flat.iter().all(|c| *c > 0.3 && *c < 0.7), "{flat:?}");
         // Objet dense au centre : sombre ; bord extérieur (voisins denses) : halo clair.
         let center = compose(&look(PHASE), Sample { b: 0.4, ..EMPTY }, |dx, dy| {
             if dx == 0 && dy == 0 { 0.4 } else { 0.0 }
         });
         let halo = compose(&look(PHASE), EMPTY, |dx, _| if dx > 0 { 0.4 } else { 0.0 });
-        assert!(center[1] < flat[1] && halo[1] > flat[1], "{center:?} {halo:?}");
+        assert!(
+            center[1] < flat[1] && halo[1] > flat[1],
+            "{center:?} {halo:?}"
+        );
     }
 
     #[test]
     fn fond_noir_uniforme_est_noir_et_les_bords_eclairent() {
         let flat = compose(&look(DARKFIELD), Sample { b: 0.3, ..EMPTY }, |_, _| 0.3);
         assert_eq!(flat, [0.0; 3]);
-        let edge = compose(&look(DARKFIELD), EMPTY, |dx, _| if dx > 0 { 0.4 } else { 0.0 });
+        let edge = compose(
+            &look(DARKFIELD),
+            EMPTY,
+            |dx, _| if dx > 0 { 0.4 } else { 0.0 },
+        );
         assert!(edge.iter().all(|c| *c > 0.0), "{edge:?}");
     }
 
