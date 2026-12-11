@@ -1,17 +1,77 @@
 //! Encodeur PNG minimal écrit à la main : RGB 8 bits, sans compression (zlib à blocs « stockés »),
 //! filtre 0 sur chaque ligne. Fichiers plus lourds qu'un PNG compressé, mais valides et lisibles partout.
 
-pub fn crc32(_data: &[u8]) -> u32 {
-    0
+/// Plus grand bloc deflate stocké.
+const STORED_MAX: usize = 65_535;
+
+/// CRC-32 (polynôme réfléchi 0xEDB88320), table calculée à la demande.
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (n, entry) in table.iter_mut().enumerate() {
+        let mut c = n as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+        }
+        *entry = c;
+    }
+    !data.iter().fold(!0u32, |c, &b| {
+        table[((c ^ u32::from(b)) & 0xFF) as usize] ^ (c >> 8)
+    })
 }
 
-pub fn adler32(_data: &[u8]) -> u32 {
-    0
+pub fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
+}
+
+fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let crc = crc32(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
 }
 
 /// Encode une image RGB (`width * height * 3` octets, lignes du haut vers le bas).
-pub fn encode(_width: u32, _height: u32, _rgb: &[u8]) -> Vec<u8> {
-    Vec::new()
+pub fn encode(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    let row = width as usize * 3;
+    assert_eq!(rgb.len(), row * height as usize, "taille de l'image RGB");
+    // Lignes précédées de leur octet de filtre (0 : aucun).
+    let mut raw = Vec::with_capacity((row + 1) * height as usize);
+    for line in rgb.chunks(row) {
+        raw.push(0);
+        raw.extend_from_slice(line);
+    }
+    // zlib : en-tête (deflate, fenêtre 32 Ko, niveau minimal, somme de contrôle valide), blocs stockés, Adler-32.
+    let mut zlib = vec![0x78, 0x01];
+    let blocks = raw.chunks(STORED_MAX).count().max(1);
+    for (i, block) in raw.chunks(STORED_MAX).enumerate() {
+        zlib.push(u8::from(i + 1 == blocks));
+        let len = block.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(block);
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8 bits, RGB, deflate, filtre adaptatif, sans entrelacement
+    chunk(&mut png, b"IHDR", &ihdr);
+    chunk(&mut png, b"IDAT", &zlib);
+    chunk(&mut png, b"IEND", &[]);
+    png
 }
 
 #[cfg(test)]

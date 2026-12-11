@@ -72,11 +72,25 @@ pub struct FieldsMut<'a> {
 
 /// Un pas complet : Gray-Scott avec feed `f x R` et élimination `k + G x TOX_KILL` locaux, puis diffusion
 /// et retour vers 1 de R, diffusion et décroissance de G. Avec R = 1 et G = 0, A et B sont ceux de `step`.
-pub fn step_full(src: &Fields, out: &mut FieldsMut, _w: usize, _h: usize, _p: &Params) {
-    out.a.copy_from_slice(src.a);
-    out.b.copy_from_slice(src.b);
-    out.r.copy_from_slice(src.r);
-    out.g.copy_from_slice(src.g);
+pub fn step_full(src: &Fields, out: &mut FieldsMut, w: usize, h: usize, p: &Params) {
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let (av, bv, rv, gv) = (src.a[i], src.b[i], src.r[i], src.g[i]);
+            let f = p.f * rv;
+            let k = p.k + gv * TOX_KILL;
+            let reaction = av * bv * bv;
+            out.a[i] =
+                av + p.dt * (p.da * laplacian(src.a, w, h, x, y) - reaction + f * (1.0 - av));
+            out.b[i] = bv + p.dt * (p.db * laplacian(src.b, w, h, x, y) + reaction - (k + f) * bv);
+            out.r[i] = rv
+                + p.dt
+                    * (NUTRIENT_DIFFUSION * laplacian(src.r, w, h, x, y)
+                        + NUTRIENT_RELAX * (1.0 - rv));
+            out.g[i] =
+                gv + p.dt * (TOXIN_DIFFUSION * laplacian(src.g, w, h, x, y) - TOXIN_DECAY * gv);
+        }
+    }
 }
 
 /// Couplage inverse : les traces de Physarum nourrissent B après le pas (même ordre que medium.wgsl).

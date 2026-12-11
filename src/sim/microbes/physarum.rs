@@ -30,8 +30,8 @@ pub const MAX_DEPOSIT: f32 = 20.0;
 pub const TOX_REPEL: f32 = 50.0;
 
 /// Champ perçu par un capteur : traces + couplage x B − TOX_REPEL x toxine (même ordre que agents.wgsl).
-pub fn perceived(_trail: f32, _b: f32, _toxin: f32, _coupling: f32) -> f32 {
-    0.0
+pub fn perceived(trail: f32, b: f32, toxin: f32, coupling: f32) -> f32 {
+    trail + coupling * b - TOX_REPEL * toxin
 }
 
 /// Valeurs de référence de Jones (2010).
