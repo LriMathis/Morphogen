@@ -1,12 +1,16 @@
-// Les modules sont branchés au fil de l'étape 1.
-#![allow(dead_code)]
-
+mod app;
 mod gpu;
+mod render;
 mod selftest;
 mod sim;
+mod ui;
 
 fn main() {
     if std::env::args().any(|a| a == "--selftest") {
         std::process::exit(selftest::run());
+    }
+    if let Err(message) = app::run() {
+        eprintln!("Morphogen : {message}");
+        std::process::exit(1);
     }
 }

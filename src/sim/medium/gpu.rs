@@ -34,7 +34,6 @@ struct GpuParams {
 }
 
 pub struct Medium {
-    pub size: u32,
     pub textures: [wgpu::Texture; 2],
     /// Indice de la texture qui contient l'état le plus récent.
     pub current: usize,
@@ -171,7 +170,6 @@ impl Medium {
         let bind_groups = [make_group(0), make_group(1)];
 
         Self {
-            size,
             textures,
             current: 0,
             params: GpuParams {
