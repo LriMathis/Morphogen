@@ -27,11 +27,19 @@ struct World {
   seed_offset: u32,
   seed_count: u32,
   _pad_agents: u32,
-  // affichage
+  // microscope
   aspect_x: f32,
   aspect_y: f32,
-  trail_gain: f32,
-  _pad: f32,
+  trail_weight: f32,
+  mode: u32,
+  fluo_mask: u32,
+  exposure: f32,
+  bloom_threshold: f32,
+  bloom_knee: f32,
+  bloom_intensity: f32,
+  vignette: f32,
+  screen_w: f32,
+  screen_h: f32,
 };
 
 @group(0) @binding(0) var<uniform> world: World;

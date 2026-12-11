@@ -1,5 +1,6 @@
 //! Panneau egui. Les réglages ne recompilent rien : ils mettent à jour des uniforms.
 
+use crate::render::post::optics;
 use crate::sim::medium::presets::PRESETS;
 use crate::sim::microbes::physarum::{AgentParams, JONES, MAX_DEPOSIT};
 use crate::sim::world::BrushMode;
@@ -23,11 +24,33 @@ pub struct Settings {
     pub decay: f32,
     pub coupling: f32,
     pub trail_feed: f32,
-    pub trail_gain: f32,
+    /// Mode d'observation, touches 1 à 4 (`optics::BRIGHTFIELD` à `optics::FLUORESCENCE`).
+    pub mode: u32,
+    /// Contourne le post-traitement (méthode de débogage du CLAUDE.md).
+    pub raw: bool,
+    pub dapi: bool,
+    pub gfp: bool,
+    pub rfp: bool,
+    pub exposure: f32,
+    pub bloom_threshold: f32,
+    pub bloom_knee: f32,
+    pub bloom_intensity: f32,
+    pub vignette: f32,
+    pub trail_weight: f32,
     pub show_help: bool,
 }
 
 impl Settings {
+    /// Mode envoyé au GPU : le mode brut l'emporte sur le mode choisi.
+    pub fn render_mode(&self) -> u32 {
+        if self.raw { optics::RAW } else { self.mode }
+    }
+
+    pub fn fluo_mask(&self) -> u32 {
+        let bit = |on: bool, b: u32| if on { b } else { 0 };
+        bit(self.dapi, optics::DAPI) | bit(self.gfp, optics::GFP) | bit(self.rfp, optics::RFP)
+    }
+
     pub fn agent_params(&self) -> AgentParams {
         AgentParams {
             sensor_angle: self.sensor_angle_deg.to_radians(),
@@ -59,7 +82,17 @@ impl Default for Settings {
             decay: JONES.decay,
             coupling: 20.0,
             trail_feed: 0.0,
-            trail_gain: 0.03,
+            mode: optics::FLUORESCENCE,
+            raw: false,
+            dapi: true,
+            gfp: true,
+            rfp: true,
+            exposure: 1.0,
+            bloom_threshold: 1.0,
+            bloom_knee: 0.5,
+            bloom_intensity: 0.6,
+            vignette: 0.25,
+            trail_weight: 0.02,
             show_help: false,
         }
     }
@@ -72,7 +105,9 @@ pub struct Stats {
     pub gpu_medium_steps: u32,
     pub gpu_agents_ms: f32,
     pub gpu_trail_ms: f32,
-    pub gpu_display_ms: f32,
+    pub gpu_compose_ms: f32,
+    pub gpu_bloom_ms: f32,
+    pub gpu_finish_ms: f32,
 }
 
 #[derive(Default)]
@@ -168,7 +203,14 @@ pub fn show(ctx: &egui::Context, s: &mut Settings, stats: &Stats) -> Actions {
                 ms(stats.gpu_agents_ms),
                 ms(stats.gpu_trail_ms)
             ));
-            ui.label(format!("GPU affichage : {}", ms(stats.gpu_display_ms)));
+            let post = stats.gpu_compose_ms + stats.gpu_bloom_ms + stats.gpu_finish_ms;
+            ui.label(format!(
+                "GPU microscope : {} (composition {}, bloom {}, finition {})",
+                ms(post),
+                ms(stats.gpu_compose_ms),
+                ms(stats.gpu_bloom_ms),
+                ms(stats.gpu_finish_ms)
+            ));
         });
     egui::Window::new("Physarum")
         .default_pos([12.0, 440.0])
@@ -211,12 +253,75 @@ pub fn show(ctx: &egui::Context, s: &mut Settings, stats: &Stats) -> Actions {
                 &help::TRAIL_FEED,
                 Some(5),
             );
-            changed |= slider(ui, &mut s.trail_gain, 0.001..=0.2, &help::TRAIL_GAIN, None);
             actions.world_changed |= changed;
             actions.agents_reset = ui
                 .button(help::AGENTS_RESET.label)
                 .on_hover_text(help::AGENTS_RESET.text)
                 .clicked();
+        });
+    egui::Window::new("Microscope")
+        .default_pos([12.0, 760.0])
+        .resizable(false)
+        .show(ctx, |ui| {
+            let mut changed = false;
+            ui.label(help::MODE.label).on_hover_text(help::MODE.text);
+            ui.horizontal_wrapped(|ui| {
+                for (mode, name) in [
+                    (optics::BRIGHTFIELD, "1 fond clair"),
+                    (optics::PHASE, "2 contraste de phase"),
+                    (optics::DARKFIELD, "3 fond noir"),
+                    (optics::FLUORESCENCE, "4 fluorescence"),
+                ] {
+                    changed |= ui
+                        .radio_value(&mut s.mode, mode, name)
+                        .on_hover_text(help::MODE.text)
+                        .changed();
+                }
+            });
+            if s.mode == optics::FLUORESCENCE {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{} :", help::CHANNELS.label))
+                        .on_hover_text(help::CHANNELS.text);
+                    for (on, name) in [
+                        (&mut s.dapi, "DAPI"),
+                        (&mut s.gfp, "GFP"),
+                        (&mut s.rfp, "RFP"),
+                    ] {
+                        changed |= ui
+                            .checkbox(on, name)
+                            .on_hover_text(help::CHANNELS.text)
+                            .changed();
+                    }
+                });
+            }
+            changed |= slider(ui, &mut s.exposure, 0.1..=8.0, &help::EXPOSURE, None);
+            changed |= slider(
+                ui,
+                &mut s.bloom_threshold,
+                0.0..=4.0,
+                &help::BLOOM_THRESHOLD,
+                None,
+            );
+            changed |= slider(
+                ui,
+                &mut s.bloom_intensity,
+                0.0..=2.0,
+                &help::BLOOM_INTENSITY,
+                None,
+            );
+            changed |= slider(ui, &mut s.vignette, 0.0..=1.0, &help::VIGNETTE, None);
+            changed |= slider(
+                ui,
+                &mut s.trail_weight,
+                0.001..=0.1,
+                &help::TRAIL_WEIGHT,
+                None,
+            );
+            changed |= ui
+                .checkbox(&mut s.raw, help::RAW.label)
+                .on_hover_text(help::RAW.text)
+                .changed();
+            actions.world_changed |= changed;
         });
     help::show(ctx, &mut s.show_help);
     actions
