@@ -25,7 +25,7 @@ pub fn self_test_params() -> Params {
 pub const TOXIN_OFFSET: i32 = 10;
 pub const TOXIN_HALF: i32 = 8;
 /// Mode d'initialisation GPU du motif de chimie.
-pub const CHEM_INIT_MODE: u32 = 2;
+pub const CHEM_INIT_MODE: u32 = super::gpu::InitMode::Chemistry as u32;
 
 /// Motif de chimie (mode 2 de `init_main`) : carré central, nutriment `1 + x / 256`, carré de toxine.
 /// Renvoie (a, b, r, g).

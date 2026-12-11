@@ -1,8 +1,9 @@
 //! Panneau egui. Les réglages ne recompilent rien : ils mettent à jour des uniforms.
 
+use crate::experiment::limits;
 use crate::render::post::optics;
 use crate::sim::medium::presets::PRESETS;
-use crate::sim::microbes::physarum::{AgentParams, JONES, MAX_DEPOSIT};
+use crate::sim::microbes::physarum::{AgentParams, JONES};
 use crate::sim::world::BrushMode;
 use crate::ui::help::{self, Help};
 
@@ -44,6 +45,19 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Réglages chargés d'un preset, avec l'état de l'interface en cours (pause, aide, mode brut, pinceau),
+    /// qui ne fait pas partie des presets.
+    pub fn with_ui_of(self, current: &Settings) -> Settings {
+        Settings {
+            paused: current.paused,
+            show_help: current.show_help,
+            raw: current.raw,
+            brush_mode: current.brush_mode,
+            brush_radius: current.brush_radius,
+            ..self
+        }
+    }
+
     /// Graine suivante (bouton « nouvelle graine »).
     pub fn next_seed(&mut self) {
         self.seed = self.seed.wrapping_add(1);
@@ -165,8 +179,10 @@ fn slider<T: egui::emath::Numeric>(
     decimals: Option<usize>,
 ) -> bool {
     let mut widget = egui::Slider::new(value, range).text(h.label);
+    // Décimales d'affichage seulement : `fixed_decimals` arrondirait la valeur stockée à chaque frame et
+    // réécrirait en silence un réglage chargé d'un preset.
     if let Some(d) = decimals {
-        widget = widget.fixed_decimals(d);
+        widget = widget.min_decimals(d);
     }
     ui.add(widget).on_hover_text(h.text).changed()
 }
@@ -196,9 +212,9 @@ pub fn show(
                 })
                 .response
                 .on_hover_text(help::PRESET.text);
-            actions.params_changed |= slider(ui, &mut s.f, 0.01..=0.1, &help::F, Some(4));
-            actions.params_changed |= slider(ui, &mut s.k, 0.03..=0.08, &help::K, Some(4));
-            slider(ui, &mut s.substeps, 1..=32, &help::SUBSTEPS, None);
+            actions.params_changed |= slider(ui, &mut s.f, limits::F, &help::F, Some(4));
+            actions.params_changed |= slider(ui, &mut s.k, limits::K, &help::K, Some(4));
+            slider(ui, &mut s.substeps, limits::SUBSTEPS, &help::SUBSTEPS, None);
             ui.label(format!("{} :", help::BRUSH_MODE.label))
                 .on_hover_text(help::BRUSH_MODE.text);
             ui.horizontal_wrapped(|ui| {
@@ -218,7 +234,7 @@ pub fn show(
             actions.params_changed |= slider(
                 ui,
                 &mut s.brush_radius,
-                2.0..=64.0,
+                limits::BRUSH_RADIUS,
                 &help::BRUSH_RADIUS,
                 None,
             );
@@ -273,20 +289,26 @@ pub fn show(
             changed |= slider(
                 ui,
                 &mut s.sensor_angle_deg,
-                5.0..=90.0,
+                limits::SENSOR_ANGLE,
                 &help::SENSOR_ANGLE,
                 None,
             );
-            changed |= slider(ui, &mut s.sensor_dist, 1.0..=40.0, &help::SENSOR_DIST, None);
-            changed |= slider(ui, &mut s.turn_angle_deg, 5.0..=90.0, &help::TURN, None);
-            changed |= slider(ui, &mut s.step, 0.2..=4.0, &help::STEP, None);
-            changed |= slider(ui, &mut s.deposit, 0.5..=MAX_DEPOSIT, &help::DEPOSIT, None);
-            changed |= slider(ui, &mut s.decay, 0.01..=0.5, &help::DECAY, None);
-            changed |= slider(ui, &mut s.coupling, 0.0..=200.0, &help::COUPLING, None);
+            changed |= slider(
+                ui,
+                &mut s.sensor_dist,
+                limits::SENSOR_DIST,
+                &help::SENSOR_DIST,
+                None,
+            );
+            changed |= slider(ui, &mut s.turn_angle_deg, limits::TURN, &help::TURN, None);
+            changed |= slider(ui, &mut s.step, limits::STEP, &help::STEP, None);
+            changed |= slider(ui, &mut s.deposit, limits::DEPOSIT, &help::DEPOSIT, None);
+            changed |= slider(ui, &mut s.decay, limits::DECAY, &help::DECAY, None);
+            changed |= slider(ui, &mut s.coupling, limits::COUPLING, &help::COUPLING, None);
             changed |= slider(
                 ui,
                 &mut s.trail_feed,
-                0.0..=0.001,
+                limits::TRAIL_FEED,
                 &help::TRAIL_FEED,
                 Some(5),
             );
@@ -331,26 +353,26 @@ pub fn show(
                     }
                 });
             }
-            changed |= slider(ui, &mut s.exposure, 0.1..=8.0, &help::EXPOSURE, None);
+            changed |= slider(ui, &mut s.exposure, limits::EXPOSURE, &help::EXPOSURE, None);
             changed |= slider(
                 ui,
                 &mut s.bloom_threshold,
-                0.0..=4.0,
+                limits::BLOOM_THRESHOLD,
                 &help::BLOOM_THRESHOLD,
                 None,
             );
             changed |= slider(
                 ui,
                 &mut s.bloom_intensity,
-                0.0..=2.0,
+                limits::BLOOM_INTENSITY,
                 &help::BLOOM_INTENSITY,
                 None,
             );
-            changed |= slider(ui, &mut s.vignette, 0.0..=1.0, &help::VIGNETTE, None);
+            changed |= slider(ui, &mut s.vignette, limits::VIGNETTE, &help::VIGNETTE, None);
             changed |= slider(
                 ui,
                 &mut s.trail_weight,
-                0.0005..=0.05,
+                limits::TRAIL_WEIGHT,
                 &help::TRAIL_WEIGHT,
                 Some(4),
             );
@@ -383,13 +405,10 @@ pub fn show(
                     .clicked();
             });
             ui.horizontal(|ui| {
-                let current = exp.presets.get(exp.selected).cloned().unwrap_or_default();
+                // Emprunt à chaque frame ; le nom n'est copié qu'au clic sur « charger ».
+                let current = exp.presets.get(exp.selected).map(String::as_str);
                 egui::ComboBox::from_id_salt("presets")
-                    .selected_text(if current.is_empty() {
-                        "(aucun)"
-                    } else {
-                        &current
-                    })
+                    .selected_text(current.unwrap_or("(aucun)"))
                     .show_ui(ui, |ui| {
                         for (i, name) in exp.presets.iter().enumerate() {
                             ui.selectable_value(&mut exp.selected, i, name);
@@ -399,9 +418,8 @@ pub fn show(
                     .button(help::LOAD.label)
                     .on_hover_text(help::LOAD.text)
                     .clicked()
-                    && !current.is_empty()
                 {
-                    actions.load = Some(current);
+                    actions.load = current.map(str::to_owned);
                 }
                 actions.refresh_presets = ui.button("actualiser").clicked();
             });
@@ -426,6 +444,68 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn un_preset_charge_garde_l_etat_de_l_interface() {
+        let current = Settings {
+            paused: true,
+            show_help: true,
+            raw: true,
+            brush_mode: BrushMode::Toxin,
+            brush_radius: 40.0,
+            f: 0.05,
+            ..Settings::default()
+        };
+        let loaded = Settings {
+            f: 0.03,
+            seed: 9,
+            ..Settings::default()
+        };
+        let merged = loaded.clone().with_ui_of(&current);
+        assert_eq!((merged.f, merged.seed), (0.03, 9));
+        assert!(merged.paused && merged.show_help && merged.raw);
+        assert_eq!(
+            (merged.brush_mode, merged.brush_radius),
+            (BrushMode::Toxin, 40.0)
+        );
+    }
+
+    #[test]
+    fn un_curseur_ne_modifie_pas_une_valeur_dans_sa_plage() {
+        // egui arrondit la valeur affichée si un nombre de décimales est imposé : une valeur chargée
+        // (0.031234) ne doit pas être réécrite (0.0312) sans que l'uniform le sache.
+        let ctx = egui::Context::default();
+        let mut s = Settings {
+            f: 0.031_234,
+            trail_feed: 0.000_123_4,
+            trail_weight: 0.001_234_5,
+            ..Settings::default()
+        };
+        let before = s.clone();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut exp = ExperimentUi {
+                name: String::new(),
+                presets: Vec::new(),
+                selected: 0,
+                status: String::new(),
+                capture_available: false,
+            };
+            let stats = Stats {
+                adapter: String::new(),
+                frame_ms: 0.0,
+                gpu_medium_ms: 0.0,
+                gpu_medium_steps: 0,
+                gpu_agents_ms: 0.0,
+                gpu_trail_ms: 0.0,
+                gpu_compose_ms: 0.0,
+                gpu_bloom_ms: 0.0,
+                gpu_finish_ms: 0.0,
+            };
+            let _ = show(ui.ctx(), &mut s, &stats, &mut exp);
+        });
+        output.textures_delta.clear();
+        assert_eq!(s, before);
+    }
 
     #[test]
     fn nouvelle_graine_change_la_graine() {

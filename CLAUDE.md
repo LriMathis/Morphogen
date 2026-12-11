@@ -62,15 +62,21 @@ src/
     profiler.rs            timestamp queries par passe, relecture non bloquante
   sim/
     clock.rs               horloge à pas fixe
-    medium/                Gray-Scott : référence CPU (gray_scott.rs), presets, motifs, medium.rs + medium.wgsl
-    microbes/              agents (étape 2)
+    world.rs + .wgsl       WorldParams, l'uniform unique de toutes les passes
+    medium/                Gray-Scott, nutriment et toxine : référence CPU (gray_scott.rs), presets, motifs, gpu.rs + medium.wgsl
+    microbes/              Physarum : référence CPU (physarum.rs), agents.rs + agents.wgsl (agents et traces)
   render/
-    display.rs + .wgsl     affichage du milieu
-    post/                  microscope (étape 3)
+    post/                  microscope : optics.rs (référence CPU), compose, bloom, finish (.wgsl)
+  experiment/
+    preset.rs              presets texte « clé = valeur » (lecture, écriture, validation)
+    limits.rs              plages des réglages, partagées par le panneau et les presets
+    png.rs                 encodeur PNG écrit à la main
+    capture.rs             capture PNG asynchrone
   ui/
-    panel.rs               panneau egui
+    panel.rs               panneau egui (réglages, fenêtres Physarum, Microscope, Expérience)
+    help.rs                aide des réglages (infobulles et fenêtre d'aide)
     brush.rs               pinceau
-presets/                   scénarios sauvegardés (étape 4)
+presets/                   presets de référence (*.morpho)
 ```
 
 ## Données GPU (référence)

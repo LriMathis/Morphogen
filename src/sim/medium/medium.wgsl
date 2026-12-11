@@ -47,7 +47,8 @@ fn step_main(@builtin(global_invocation_id) gid: vec3u) {
   // Couplage inverse : les traces nourrissent B. Avec trail_feed = 0, nb est inchangé à l'identique.
   nb += world.dt * world.trail_feed * trail[c.y * size.x + c.x];
 
-  // Pinceaux : 0 morphogène B, 2 nutriment, 3 toxine, 4 gomme (1 ensemence les agents, ailleurs).
+  // Pinceaux (= BrushMode, et `apply_brush` de gray_scott.rs) : 0 morphogène B, 2 nutriment, 3 toxine,
+  // 4 gomme ; 1 ensemence les agents (agents.wgsl).
   let brush = vec2f(world.brush_x, world.brush_y);
   if (world.brush_active != 0u && distance(vec2f(c), brush) < world.brush_radius) {
     switch world.brush_mode {

@@ -1,6 +1,9 @@
 //! Preset d'expérience : fichier texte `clé = valeur`, une ligne par réglage, `#` pour les commentaires.
 //! La première ligne utile est `format = morphogen-1`. Une clé absente garde sa valeur par défaut.
 
+use std::ops::RangeInclusive;
+
+use super::limits;
 use crate::render::post::optics;
 use crate::sim::medium::presets::PRESETS;
 use crate::ui::panel::Settings;
@@ -51,12 +54,31 @@ fn parse<T: std::str::FromStr>(value: &str, line: usize, key: &str) -> Result<T,
         .map_err(|_| format!("ligne {line} : valeur invalide pour {key} : « {value} »"))
 }
 
+/// Lit une valeur et la refuse hors de la plage du curseur correspondant (NaN et infinis compris :
+/// aucune comparaison ne les place dans une plage).
+fn parse_in<T>(value: &str, line: usize, key: &str, range: RangeInclusive<T>) -> Result<T, String>
+where
+    T: std::str::FromStr + PartialOrd + std::fmt::Display,
+{
+    let v: T = parse(value, line, key)?;
+    if range.contains(&v) {
+        Ok(v)
+    } else {
+        Err(format!(
+            "ligne {line} : {key} = {value} hors de la plage [{}, {}]",
+            range.start(),
+            range.end()
+        ))
+    }
+}
+
 /// Lit un preset. Erreur avec numéro de ligne pour une ligne mal formée ou une valeur invalide.
 /// Les clés inconnues sont ignorées et renvoyées dans `warnings`.
 pub fn from_text(text: &str) -> Result<(Settings, Vec<String>), String> {
     let mut s = Settings::default();
     let mut warnings = Vec::new();
     let mut format_seen = false;
+    let mut seen = std::collections::HashSet::new();
     for (index, raw) in text.lines().enumerate() {
         let n = index + 1;
         let content = raw.split('#').next().unwrap_or("").trim();
@@ -76,31 +98,42 @@ pub fn from_text(text: &str) -> Result<(Settings, Vec<String>), String> {
             format_seen = true;
             continue;
         }
+        if !seen.insert(key.to_string()) {
+            warnings.push(format!(
+                "ligne {n} : clé {key} répétée, la dernière valeur l'emporte"
+            ));
+        }
         match key {
             "seed" => s.seed = parse(value, n, key)?,
             "preset" => s.preset = parse(value, n, key)?,
-            "f" => s.f = parse(value, n, key)?,
-            "k" => s.k = parse(value, n, key)?,
-            "substeps" => s.substeps = parse(value, n, key)?,
+            "f" => s.f = parse_in(value, n, key, limits::F)?,
+            "k" => s.k = parse_in(value, n, key, limits::K)?,
+            "substeps" => s.substeps = parse_in(value, n, key, limits::SUBSTEPS)?,
             "agents_on" => s.agents_on = parse(value, n, key)?,
-            "sensor_angle_deg" => s.sensor_angle_deg = parse(value, n, key)?,
-            "turn_angle_deg" => s.turn_angle_deg = parse(value, n, key)?,
-            "sensor_dist" => s.sensor_dist = parse(value, n, key)?,
-            "step" => s.step = parse(value, n, key)?,
-            "deposit" => s.deposit = parse(value, n, key)?,
-            "decay" => s.decay = parse(value, n, key)?,
-            "coupling" => s.coupling = parse(value, n, key)?,
-            "trail_feed" => s.trail_feed = parse(value, n, key)?,
+            "sensor_angle_deg" => {
+                s.sensor_angle_deg = parse_in(value, n, key, limits::SENSOR_ANGLE)?
+            }
+            "turn_angle_deg" => s.turn_angle_deg = parse_in(value, n, key, limits::TURN)?,
+            "sensor_dist" => s.sensor_dist = parse_in(value, n, key, limits::SENSOR_DIST)?,
+            "step" => s.step = parse_in(value, n, key, limits::STEP)?,
+            "deposit" => s.deposit = parse_in(value, n, key, limits::DEPOSIT)?,
+            "decay" => s.decay = parse_in(value, n, key, limits::DECAY)?,
+            "coupling" => s.coupling = parse_in(value, n, key, limits::COUPLING)?,
+            "trail_feed" => s.trail_feed = parse_in(value, n, key, limits::TRAIL_FEED)?,
             "mode" => s.mode = parse(value, n, key)?,
             "dapi" => s.dapi = parse(value, n, key)?,
             "gfp" => s.gfp = parse(value, n, key)?,
             "rfp" => s.rfp = parse(value, n, key)?,
-            "exposure" => s.exposure = parse(value, n, key)?,
-            "bloom_threshold" => s.bloom_threshold = parse(value, n, key)?,
-            "bloom_knee" => s.bloom_knee = parse(value, n, key)?,
-            "bloom_intensity" => s.bloom_intensity = parse(value, n, key)?,
-            "vignette" => s.vignette = parse(value, n, key)?,
-            "trail_weight" => s.trail_weight = parse(value, n, key)?,
+            "exposure" => s.exposure = parse_in(value, n, key, limits::EXPOSURE)?,
+            "bloom_threshold" => {
+                s.bloom_threshold = parse_in(value, n, key, limits::BLOOM_THRESHOLD)?
+            }
+            "bloom_knee" => s.bloom_knee = parse_in(value, n, key, limits::BLOOM_KNEE)?,
+            "bloom_intensity" => {
+                s.bloom_intensity = parse_in(value, n, key, limits::BLOOM_INTENSITY)?
+            }
+            "vignette" => s.vignette = parse_in(value, n, key, limits::VIGNETTE)?,
+            "trail_weight" => s.trail_weight = parse_in(value, n, key, limits::TRAIL_WEIGHT)?,
             "format" => return Err(format!("ligne {n} : « format » répété")),
             _ => warnings.push(format!("ligne {n} : clé inconnue ignorée : « {key} »")),
         }
@@ -286,6 +319,42 @@ mod tests {
         ] {
             assert!(!valid_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn valeurs_hostiles_refusees() {
+        for line in [
+            "substeps = 4000000000",
+            "substeps = 0",
+            "deposit = 1e9",
+            "f = NaN",
+            "k = inf",
+            "decay = -0.5",
+            "exposure = 1e30",
+        ] {
+            let text = format!("format = morphogen-1\n{line}\n");
+            let err = from_text(&text).expect_err(line);
+            assert!(err.contains("ligne 2"), "{line} : {err}");
+        }
+    }
+
+    #[test]
+    fn bornes_des_plages_acceptees() {
+        let text = "format = morphogen-1\nsubsteps = 32\ndeposit = 20\ntrail_feed = 0\n";
+        let (s, _) = from_text(text).unwrap();
+        assert_eq!((s.substeps, s.deposit, s.trail_feed), (32, 20.0, 0.0));
+    }
+
+    #[test]
+    fn cle_en_double_signalee() {
+        let (s, warnings) = from_text("format = morphogen-1\nf = 0.05\nf = 0.06\n").unwrap();
+        assert_eq!(s.f, 0.06);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("ligne 3") && w.contains('f')),
+            "{warnings:?}"
+        );
     }
 
     #[test]

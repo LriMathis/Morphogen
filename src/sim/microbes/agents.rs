@@ -17,6 +17,13 @@ pub struct Trail {
 }
 
 impl Trail {
+    /// Efface les traces et le dépôt. Indépendant des agents : même arrêtés, leurs anciennes traces ne
+    /// doivent ni s'afficher ni nourrir B après une réinitialisation.
+    pub fn clear(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.clear_buffer(&self.map, 0, None);
+        encoder.clear_buffer(&self.deposit, 0, None);
+    }
+
     pub fn new(device: &wgpu::Device, size: u32) -> Self {
         let bytes = u64::from(size) * u64::from(size) * 4;
         let make = |label: &str| {
@@ -187,7 +194,7 @@ impl Agents {
         }
     }
 
-    /// Replace les agents en disque central et efface les traces au prochain `encode_update`.
+    /// Replace les agents en disque central au prochain `encode_update` (les traces : `Trail::clear`).
     pub fn reset(&mut self) {
         self.pending_init = true;
     }
@@ -202,14 +209,9 @@ impl Agents {
     pub fn encode_update(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
-        trail: &Trail,
         medium_state: usize,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
-        if self.pending_init {
-            encoder.clear_buffer(&trail.map, 0, None);
-            encoder.clear_buffer(&trail.deposit, 0, None);
-        }
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("agents"),
             timestamp_writes,

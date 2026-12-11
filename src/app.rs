@@ -86,6 +86,8 @@ struct State {
     brush: Brush,
     experiment: ExperimentUi,
     capture: Capture,
+    /// Traces à effacer dans la prochaine frame encodée, que les agents tournent ou non.
+    clear_trail: bool,
     seed_offset: u32,
     last: Instant,
     frames: u32,
@@ -137,7 +139,9 @@ impl State {
             );
         }
         // Capture PNG : la surface doit pouvoir être copiée ; sinon le bouton est désactivé.
-        let capture_available = caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
+        // Il faut aussi un format 8 bits RGBA ou BGRA : la relecture suppose 4 octets par pixel.
+        let capture_available = caps.usages.contains(wgpu::TextureUsages::COPY_SRC)
+            && crate::experiment::capture::capturable(config.format);
         if capture_available {
             config.usage |= wgpu::TextureUsages::COPY_SRC;
         }
@@ -212,6 +216,7 @@ impl State {
             stats,
             brush: Brush::default(),
             capture: Capture::default(),
+            clear_trail: false,
             experiment: ExperimentUi {
                 name: "essai".to_string(),
                 presets: preset::list(),
@@ -271,8 +276,11 @@ impl State {
                     self.settings.mode = mode;
                     self.settings.raw = false;
                     apply_settings(self.world.edit(), &self.settings);
-                } else if code == KeyCode::KeyP && self.experiment.capture_available {
-                    self.capture.request();
+                } else if code == KeyCode::KeyP
+                    && self.experiment.capture_available
+                    && let Some(message) = self.capture.request()
+                {
+                    self.experiment.status = message;
                 }
             }
             WindowEvent::MouseInput {
@@ -331,13 +339,24 @@ impl State {
             actions.reset = true;
             actions.agents_reset = true;
         }
-        if actions.capture {
-            self.capture.request();
+        if actions.capture
+            && let Some(message) = self.capture.request()
+        {
+            self.experiment.status = message;
         }
         if actions.save {
             self.experiment.status = match preset::save(&self.experiment.name, &self.settings) {
                 Ok(path) => {
                     self.experiment.presets = preset::list();
+                    // La liste est triée : on la recale sur le preset qui vient d'être écrit.
+                    if let Some(i) = self
+                        .experiment
+                        .presets
+                        .iter()
+                        .position(|n| *n == self.experiment.name)
+                    {
+                        self.experiment.selected = i;
+                    }
                     format!("preset écrit : {}", path.display())
                 }
                 Err(e) => e,
@@ -348,14 +367,9 @@ impl State {
         }
         if let Some(name) = actions.load.take() {
             match preset::load(&name) {
-                Ok((mut loaded, warnings)) => {
+                Ok((loaded, warnings)) => {
                     // L'état de l'interface n'est pas dans le preset : on garde celui en cours.
-                    loaded.paused = self.settings.paused;
-                    loaded.show_help = self.settings.show_help;
-                    loaded.raw = self.settings.raw;
-                    loaded.brush_mode = self.settings.brush_mode;
-                    loaded.brush_radius = self.settings.brush_radius;
-                    self.settings = loaded;
+                    self.settings = loaded.with_ui_of(&self.settings);
                     apply_settings(self.world.edit(), &self.settings);
                     actions.reset = true;
                     actions.agents_reset = true;
@@ -408,6 +422,7 @@ impl State {
             }
             if actions.agents_reset {
                 self.agents.reset();
+                self.clear_trail = true;
             }
         }
         if actions.step {
@@ -495,6 +510,9 @@ impl State {
         let agents_on = ticks > 0 && self.settings.agents_on;
         let trail_on = ticks > 0;
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        if std::mem::take(&mut self.clear_trail) {
+            self.trail.clear(&mut encoder);
+        }
         // Par tick : agents, traces, puis milieu. Seul le premier tick est horodaté.
         for tick in 0..ticks.max(1) {
             let ts = |pass| {
@@ -505,12 +523,8 @@ impl State {
                 }
             };
             if agents_on {
-                self.agents.encode_update(
-                    &mut encoder,
-                    &self.trail,
-                    self.medium.current,
-                    ts(Pass::Agents),
-                );
+                self.agents
+                    .encode_update(&mut encoder, self.medium.current, ts(Pass::Agents));
             }
             if trail_on {
                 self.agents

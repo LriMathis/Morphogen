@@ -1,6 +1,7 @@
 //! L'expérimentateur : presets reproductibles et captures PNG.
 
 pub mod capture;
+pub mod limits;
 pub mod png;
 pub mod preset;
 

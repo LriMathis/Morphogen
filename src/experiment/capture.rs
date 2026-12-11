@@ -2,7 +2,7 @@
 //! frame, relue par `map_async` et sondage non bloquant, puis convertie et écrite dans un thread.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use super::png;
@@ -13,6 +13,15 @@ const READY: u8 = 2;
 const FAILED: u8 = 3;
 /// Dossier des captures, relatif au dossier de lancement (ignoré par git).
 pub const DIR: &str = "captures";
+
+/// Formats de surface que la capture sait relire (4 octets par pixel, 8 bits par canal).
+pub fn capturable(format: wgpu::TextureFormat) -> bool {
+    use wgpu::TextureFormat::*;
+    matches!(
+        format,
+        Bgra8Unorm | Bgra8UnormSrgb | Rgba8Unorm | Rgba8UnormSrgb
+    )
+}
 
 /// Pixels d'une copie de texture (lignes de `padded_row` octets, 4 octets par pixel) vers du RGB serré.
 pub fn to_rgb(data: &[u8], width: u32, height: u32, padded_row: u32, bgra: bool) -> Vec<u8> {
@@ -44,6 +53,8 @@ pub struct Capture {
     copied: bool,
     pending: Option<Pending>,
     state: Arc<AtomicU8>,
+    /// Vrai de la demande jusqu'à la fin de l'écriture : une seule capture à la fois.
+    busy: Arc<AtomicBool>,
     count: u32,
     messages: (Sender<String>, Receiver<String>),
 }
@@ -55,6 +66,7 @@ impl Default for Capture {
             copied: false,
             pending: None,
             state: Arc::new(AtomicU8::new(IDLE)),
+            busy: Arc::new(AtomicBool::new(false)),
             count: 0,
             messages: channel(),
         }
@@ -62,9 +74,13 @@ impl Default for Capture {
 }
 
 impl Capture {
-    /// Demande une capture ; ignorée si une autre est encore en cours.
-    pub fn request(&mut self) {
-        self.requested = self.pending.is_none();
+    /// Demande une capture ; refusée (avec un message) si la précédente n'est pas encore écrite.
+    pub fn request(&mut self) -> Option<String> {
+        if self.busy.swap(true, Ordering::AcqRel) {
+            return Some("capture déjà en cours".to_string());
+        }
+        self.requested = true;
+        None
     }
 
     /// Dans l'encodeur de la frame, après le microscope et avant egui : copie la surface dans un tampon.
@@ -112,8 +128,9 @@ impl Capture {
         self.copied = true;
     }
 
-    /// Après le submit : lance la relecture, sonde sans attendre et, si l'image est prête, l'écrit dans un
-    /// thread. Renvoie le dernier message à afficher (fichier écrit ou erreur), s'il y en a un.
+    /// Après le submit : lance la relecture, sonde sans attendre et, si l'image est prête, confie le tampon
+    /// projeté à un thread (lecture, conversion, encodage, écriture : rien de tout cela sur le thread de
+    /// rendu). Renvoie le dernier message à afficher, s'il y en a un.
     pub fn after_submit(&mut self, device: &wgpu::Device) -> Option<String> {
         if self.copied {
             self.copied = false;
@@ -135,27 +152,15 @@ impl Capture {
         }
         match self.state.load(Ordering::Acquire) {
             READY => {
-                let p = self.pending.take()?;
-                let data = p
-                    .buffer
-                    .slice(..)
-                    .get_mapped_range()
-                    .map(|view| view.to_vec());
-                p.buffer.unmap();
                 self.state.store(IDLE, Ordering::Release);
-                match data {
-                    Ok(data) => self.write_in_background(data, p),
-                    Err(e) => {
-                        let _ = self
-                            .messages
-                            .0
-                            .send(format!("capture : relecture impossible ({e:?})"));
-                    }
+                if let Some(p) = self.pending.take() {
+                    self.write_in_background(p);
                 }
             }
             FAILED => {
-                self.pending = None;
                 self.state.store(IDLE, Ordering::Release);
+                self.pending = None;
+                self.busy.store(false, Ordering::Release);
                 let _ = self
                     .messages
                     .0
@@ -166,27 +171,54 @@ impl Capture {
         self.messages.1.try_recv().ok()
     }
 
-    fn write_in_background(&mut self, data: Vec<u8>, p: Pending) {
+    fn write_in_background(&mut self, p: Pending) {
         self.count += 1;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
+            .map_or(0, |d| d.as_millis());
         let path = std::path::Path::new(DIR).join(format!("morphogen-{stamp}-{}.png", self.count));
         let sender = self.messages.0.clone();
-        std::thread::spawn(move || {
-            let rgb = to_rgb(&data, p.width, p.height, p.padded_row, p.bgra);
-            let result = std::fs::create_dir_all(DIR)
-                .and_then(|()| std::fs::write(&path, png::encode(p.width, p.height, &rgb)));
-            let _ = sender.send(match result {
-                Ok(()) => format!(
-                    "capture écrite : {} ({}x{})",
-                    path.display(),
-                    p.width,
-                    p.height
-                ),
-                Err(e) => format!("capture : écriture de {} impossible : {e}", path.display()),
+        let busy = Arc::clone(&self.busy);
+        let spawned = std::thread::Builder::new()
+            .name("capture".to_string())
+            .spawn(move || {
+                // Un panic (tampon illisible, encodeur) doit quand même produire un message et libérer la capture.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let rgb = {
+                        let view = p
+                            .buffer
+                            .slice(..)
+                            .get_mapped_range()
+                            .map_err(|e| format!("relecture impossible ({e:?})"))?;
+                        to_rgb(&view, p.width, p.height, p.padded_row, p.bgra)
+                    };
+                    p.buffer.unmap();
+                    std::fs::create_dir_all(DIR)
+                        .and_then(|()| std::fs::write(&path, png::encode(p.width, p.height, &rgb)))
+                        .map_err(|e| format!("écriture de {} impossible : {e}", path.display()))
+                }));
+                let message = match result {
+                    Ok(Ok(())) => {
+                        format!(
+                            "capture écrite : {} ({}x{})",
+                            path.display(),
+                            p.width,
+                            p.height
+                        )
+                    }
+                    Ok(Err(e)) => format!("capture : {e}"),
+                    Err(_) => "capture : erreur interne pendant l'écriture".to_string(),
+                };
+                busy.store(false, Ordering::Release);
+                let _ = sender.send(message);
             });
-        });
+        if let Err(e) = spawned {
+            self.busy.store(false, Ordering::Release);
+            let _ = self
+                .messages
+                .0
+                .send(format!("capture : thread d'écriture impossible ({e})"));
+        }
     }
 }
 
@@ -204,6 +236,17 @@ mod tests {
             to_rgb(&data, 2, 2, 256, true),
             vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
+    }
+
+    #[test]
+    fn seuls_les_formats_8_bits_rgba_ou_bgra_sont_capturables() {
+        use wgpu::TextureFormat::*;
+        for ok in [Bgra8Unorm, Bgra8UnormSrgb, Rgba8Unorm, Rgba8UnormSrgb] {
+            assert!(capturable(ok), "{ok:?}");
+        }
+        for bad in [Rgba16Float, Rgb10a2Unorm, Rgba32Float] {
+            assert!(!capturable(bad), "{bad:?}");
+        }
     }
 
     #[test]

@@ -95,6 +95,19 @@ pub fn step_full(src: &Fields, out: &mut FieldsMut, w: usize, h: usize, p: &Para
     }
 }
 
+/// Effet d'un pinceau sur une cellule (a, b, r, g), dans son disque. Modes de `BrushMode` : 0 morphogène B,
+/// 2 nutriment, 3 toxine, 4 gomme ; les autres (1, ensemencement) ne touchent pas le milieu.
+pub fn apply_brush(mode: u32, cell: [f32; 4]) -> [f32; 4] {
+    let [a, b, r, g] = cell;
+    match mode {
+        0 => [0.5, 0.25, r, g],
+        2 => [a, b, 2.0, g],
+        3 => [a, b, r, 1.0],
+        4 => [1.0, 0.0, 1.0, 0.0],
+        _ => cell,
+    }
+}
+
 /// Couplage inverse : les traces de Physarum nourrissent B après le pas (même ordre que medium.wgsl).
 pub fn feed_trail(out_b: &mut [f32], trail: &[f32], dt: f32, feed: f32) {
     for (b, t) in out_b.iter_mut().zip(trail) {
@@ -185,6 +198,16 @@ mod tests {
         let [_, _, r, g] = full(&[1.0; 9], &[0.0; 9], &[2.0; 9], &[1.0; 9], 3, 3);
         assert!(r[4] < 2.0 && r[4] > 1.0, "{}", r[4]);
         assert!(g[4] < 1.0 && g[4] > 0.0, "{}", g[4]);
+    }
+
+    #[test]
+    fn effet_de_chaque_pinceau() {
+        let cell = [0.3, 0.2, 1.4, 0.5]; // a, b, r, g
+        assert_eq!(apply_brush(0, cell), [0.5, 0.25, 1.4, 0.5]);
+        assert_eq!(apply_brush(1, cell), cell);
+        assert_eq!(apply_brush(2, cell), [0.3, 0.2, 2.0, 0.5]);
+        assert_eq!(apply_brush(3, cell), [0.3, 0.2, 1.4, 1.0]);
+        assert_eq!(apply_brush(4, cell), [1.0, 0.0, 1.0, 0.0]);
     }
 
     #[test]
