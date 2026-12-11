@@ -66,11 +66,17 @@ pub fn srgb_encode(x: f32) -> f32 {
 
 /// Seuil doux du bloom (Karis) sur une luminance : 0 sous `threshold − knee`, `x − threshold` au-dessus
 /// de `threshold + knee`, raccord quadratique entre les deux.
+// Référence de `threshold_factor` de bloom.wgsl, vérifiée par `cargo test` seulement : le self-test
+// compare la finition avec le bloom à 0, pas la chaîne de mips elle-même.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn soft_threshold(x: f32, threshold: f32, knee: f32) -> f32 {
     x * threshold_factor(x, threshold, knee)
 }
 
 /// Facteur appliqué à une couleur dont la luminance (canal maximal) vaut `x`.
+// Référence de `threshold_factor` de bloom.wgsl, vérifiée par `cargo test` seulement : le self-test
+// compare la finition avec le bloom à 0, pas la chaîne de mips elle-même.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn threshold_factor(x: f32, threshold: f32, knee: f32) -> f32 {
     let soft = (x - threshold + knee).clamp(0.0, 2.0 * knee);
     let soft = soft * soft / (4.0 * knee + 1e-5);

@@ -90,9 +90,11 @@ impl Default for Settings {
             exposure: 1.0,
             bloom_threshold: 1.0,
             bloom_knee: 0.5,
-            bloom_intensity: 0.6,
+            // La remontée additive cumule les 5 niveaux : 0.12 donne un halo discret (réglé sur un rendu réel).
+            bloom_intensity: 0.12,
             vignette: 0.25,
-            trail_weight: 0.02,
+            // Traces de 50 à 200 sur les filaments : 0.005 les ramène au niveau de B sans saturer la phase.
+            trail_weight: 0.005,
             show_help: false,
         }
     }
