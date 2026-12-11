@@ -1,6 +1,8 @@
 //! Self-test sans fenêtre, deux vérifications GPU contre la référence CPU :
 //! 1. parité de formule : état Rgba32Float, SELF_TEST_STEPS pas, écart attendu de l'ordre de 1e-6 ;
-//! 2. chemin d'affichage : état Rgba16Float (format réel de l'application), 1 pas, écart dû à l'arrondi f16.
+//! 2. chemin d'affichage : état Rgba16Float (format réel de l'application), 1 pas, écart dû à l'arrondi f16 ;
+//! 3. traces de Physarum : TRAIL_PASSES passes de flou et décroissance, GPU contre `diffuse_decay` ;
+//! 4. agents : un pas de AGENT_TEST_COUNT agents (capteurs, couplage au morphogène B, dépôt), GPU contre `step_agent`.
 //!
 //! Sur de nombreux pas, l'écart f16 grandit (la dynamique de Turing amplifie les arrondis) : ce n'est pas
 //! une erreur de formule, d'où la séparation des deux vérifications (décision du 11/12).
@@ -12,11 +14,28 @@ use crate::sim::medium::gray_scott::step;
 use crate::sim::medium::patterns::{
     MIN_ALIVE_B, SELF_TEST_SIZE, SELF_TEST_STEPS, self_test_params, self_test_pattern,
 };
+use crate::sim::microbes::agents::{Agents, Trail};
+use crate::sim::microbes::physarum::{
+    JONES, cell, diffuse_decay, in_seed_range, rand01, step_agent, to_fixed, wrap,
+};
+use crate::sim::world::World;
 
 /// Parité de formule en f32 : 200 pas donnent environ 1.7e-6 sur la RTX 4070.
 pub const TOLERANCE_F32: f32 = 1e-4;
 /// Un pas en f16 : l'arrondi donne environ 4e-4.
 pub const TOLERANCE_F16: f32 = 1e-3;
+/// Traces en f32 : seule la division du flou peut différer d'un ulp ou deux.
+pub const TOLERANCE_TRAIL: f32 = 1e-5;
+pub const TRAIL_PASSES: usize = 50;
+/// Agents : `sin`/`cos` du GPU diffèrent légèrement de ceux du CPU.
+pub const TOLERANCE_AGENTS: f32 = 1e-3;
+pub const AGENT_TEST_COUNT: u32 = 4096;
+/// Poids du morphogène B dans le champ perçu par les agents du self-test.
+const TEST_COUPLING: f32 = 20.0;
+/// Ensemencement du self-test : la plage fait le tour du tampon circulaire (4000..4096 puis 0..104).
+const TEST_SEED_OFFSET: u32 = 4000;
+const TEST_SEED_COUNT: u32 = 200;
+const TEST_BRUSH: [f32; 3] = [30.0, 90.0, 10.0]; // x, y, rayon
 
 struct Outcome {
     max_error: f32,
@@ -63,7 +82,33 @@ fn run_inner() -> Result<bool, String> {
         display.max_error,
     );
 
-    let passed = formula_ok && display_ok;
+    let trail = compare_trail(&gpu)?;
+    let trail_ok = trail < TOLERANCE_TRAIL;
+    println!(
+        "[{}] traces (f32, {TRAIL_PASSES} passes, {n}x{n}) : écart max {trail:.3e} (tolérance {TOLERANCE_TRAIL:.0e})",
+        verdict(trail_ok),
+        n = SELF_TEST_SIZE,
+    );
+
+    let agents = compare_agents(&gpu)?;
+    let agents_ok = agents.max_error < TOLERANCE_AGENTS
+        && agents.deposit_gpu == agents.deposit_cpu
+        && agents.seeded == TEST_SEED_COUNT as usize
+        && agents.seeded_outside == 0;
+    println!(
+        "[{}] agents ({AGENT_TEST_COUNT} agents, 1 pas) : écart max position/angle {:.3e} (tolérance {TOLERANCE_AGENTS:.0e}), \
+         dépôt total GPU {} / CPU {}, {} cellule(s) de dépôt différente(s), \
+         {} agents ensemencés dont {} hors du pinceau",
+        verdict(agents_ok),
+        agents.max_error,
+        agents.deposit_gpu,
+        agents.deposit_cpu,
+        agents.cells_differing,
+        agents.seeded,
+        agents.seeded_outside,
+    );
+
+    let passed = formula_ok && display_ok && trail_ok && agents_ok;
     println!(
         "Self-test GPU/CPU : {}",
         if passed { "RÉUSSI" } else { "ÉCHEC" }
@@ -85,9 +130,16 @@ fn compare(gpu: &Gpu, format: wgpu::TextureFormat, steps: usize) -> Result<Outco
         _ => 8,
     };
 
-    let mut medium = Medium::with_format(&gpu.device, size, format);
-    medium.set_params(&params);
-    medium.reset(InitMode::CenterSquare, 0);
+    let mut world = World::new(&gpu.device);
+    {
+        let w = world.edit();
+        w.set_medium(&params);
+        w.init_mode = InitMode::CenterSquare as u32;
+    }
+    world.upload(&gpu.queue);
+    // Traces nulles (tampons initialisés à zéro par wgpu) et trail_feed = 0 : le milieu seul est comparé.
+    let trail = Trail::new(&gpu.device, size);
+    let mut medium = Medium::with_format(&gpu.device, size, format, &world, &trail.map);
 
     let bytes_per_row = size * texel_bytes;
     assert_eq!(bytes_per_row % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
@@ -98,7 +150,7 @@ fn compare(gpu: &Gpu, format: wgpu::TextureFormat, steps: usize) -> Result<Outco
         mapped_at_creation: false,
     });
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    medium.encode(&gpu.queue, &mut encoder, steps as u32, None);
+    medium.encode(&mut encoder, steps as u32, None);
     encoder.copy_texture_to_buffer(
         medium.current_texture().as_image_copy(),
         wgpu::TexelCopyBufferInfo {
@@ -157,4 +209,228 @@ fn compare(gpu: &Gpu, format: wgpu::TextureFormat, steps: usize) -> Result<Outco
         outcome.max_b = outcome.max_b.max(b[i]);
     }
     Ok(outcome)
+}
+
+/// Copie un tampon GPU vers le CPU et attend (self-test seulement, jamais dans la boucle de frame).
+fn read_buffer(gpu: &Gpu, source: &wgpu::Buffer) -> Result<Vec<u8>, String> {
+    let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("selftest-read"),
+        size: source.size(),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(source, 0, &readback, 0, source.size());
+    gpu.queue.submit([encoder.finish()]);
+    readback.slice(..).map_async(wgpu::MapMode::Read, |r| {
+        if let Err(e) = r {
+            eprintln!("Relecture GPU impossible : {e}");
+        }
+    });
+    gpu.device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .map_err(|e| format!("attente du GPU : {e}"))?;
+    let data = readback
+        .slice(..)
+        .get_mapped_range()
+        .map_err(|e| format!("lecture du tampon : {e:?}"))?
+        .to_vec();
+    Ok(data)
+}
+
+/// Monde, traces, milieu (motif du self-test, Rgba16Float) et agents de test, côté GPU.
+struct PhysarumRig {
+    world: World,
+    trail: Trail,
+    medium: Medium,
+    agents: Agents,
+}
+
+fn physarum_rig(gpu: &Gpu) -> PhysarumRig {
+    let size = SELF_TEST_SIZE as u32;
+    let mut world = World::new(&gpu.device);
+    {
+        let w = world.edit();
+        w.set_medium(&self_test_params());
+        w.set_agents(&JONES);
+        w.coupling = TEST_COUPLING;
+        w.agent_count = AGENT_TEST_COUNT;
+        w.init_mode = InitMode::CenterSquare as u32;
+    }
+    world.upload(&gpu.queue);
+    let trail = Trail::new(&gpu.device, size);
+    let medium = Medium::new(&gpu.device, size, &world, &trail.map);
+    let mut agents = Agents::new(&gpu.device, &world, &medium, &trail, AGENT_TEST_COUNT);
+    agents.skip_init(); // positions et générateurs fournis par le CPU
+    PhysarumRig {
+        world,
+        trail,
+        medium,
+        agents,
+    }
+}
+
+/// Valeurs pseudo-aléatoires reproductibles dans [0, scale).
+fn noise(count: usize, seed: u32, scale: f32) -> Vec<f32> {
+    let mut state = seed;
+    (0..count).map(|_| rand01(&mut state) * scale).collect()
+}
+
+fn compare_trail(gpu: &Gpu) -> Result<f32, String> {
+    let n = SELF_TEST_SIZE;
+    let rig = physarum_rig(gpu);
+    let mut trail = noise(n * n, 7, 1.0);
+    let mut deposit: Vec<u32> = noise(n * n, 11, 2.0).iter().map(|v| to_fixed(*v)).collect();
+    gpu.queue
+        .write_buffer(&rig.trail.map, 0, bytemuck::cast_slice(&trail));
+    gpu.queue
+        .write_buffer(&rig.trail.deposit, 0, bytemuck::cast_slice(&deposit));
+
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    for _ in 0..TRAIL_PASSES {
+        rig.agents.encode_trail(&mut encoder, 0, None);
+    }
+    gpu.queue.submit([encoder.finish()]);
+
+    // Le dépôt n'est ajouté qu'au premier passage : la passe GPU le remet ensuite à zéro.
+    let mut out = vec![0.0; n * n];
+    for _ in 0..TRAIL_PASSES {
+        diffuse_decay(&trail, &deposit, &mut out, n, n, rig.world.params().decay);
+        std::mem::swap(&mut trail, &mut out);
+        deposit.fill(0);
+    }
+
+    let gpu_trail = read_buffer(gpu, &rig.trail.map)?;
+    let gpu_trail: &[f32] = bytemuck::cast_slice(&gpu_trail);
+    Ok(gpu_trail
+        .iter()
+        .zip(&trail)
+        .map(|(g, c)| (g - c).abs())
+        .fold(0.0, f32::max))
+}
+
+struct AgentsOutcome {
+    max_error: f32,
+    seeded: usize,
+    seeded_outside: usize,
+    deposit_gpu: u64,
+    deposit_cpu: u64,
+    cells_differing: usize,
+}
+
+fn compare_agents(gpu: &Gpu) -> Result<AgentsOutcome, String> {
+    let n = SELF_TEST_SIZE;
+    let size = n as u32;
+    let count = AGENT_TEST_COUNT as usize;
+    let mut rig = physarum_rig(gpu);
+    {
+        let w = rig.world.edit();
+        w.seed_offset = TEST_SEED_OFFSET;
+        w.seed_count = TEST_SEED_COUNT;
+        [w.brush_x, w.brush_y, w.brush_radius] = TEST_BRUSH;
+    }
+    rig.world.upload(&gpu.queue);
+
+    let trail = noise(n * n, 3, 10.0);
+    let xs = noise(count, 5, size as f32);
+    let ys = noise(count, 6, size as f32);
+    let pos: Vec<[f32; 2]> = xs.iter().zip(&ys).map(|(x, y)| [*x, *y]).collect();
+    let angle = noise(count, 8, std::f32::consts::TAU);
+    let rng: Vec<u32> = (0..AGENT_TEST_COUNT)
+        .map(|i| i * 2_654_435_761 + 1)
+        .collect();
+    gpu.queue
+        .write_buffer(&rig.trail.map, 0, bytemuck::cast_slice(&trail));
+    gpu.queue
+        .write_buffer(&rig.agents.pos, 0, bytemuck::cast_slice(&pos));
+    gpu.queue
+        .write_buffer(&rig.agents.angle, 0, bytemuck::cast_slice(&angle));
+    gpu.queue
+        .write_buffer(&rig.agents.rng, 0, bytemuck::cast_slice(&rng));
+
+    // Milieu initialisé au carré central (B = 0.25 dedans, exact en f16), puis un pas d'agents.
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    rig.medium.encode(&mut encoder, 0, None);
+    rig.agents
+        .encode_update(&mut encoder, &rig.trail, rig.medium.current, None);
+    gpu.queue.submit([encoder.finish()]);
+
+    let (_, b) = self_test_pattern(n);
+    let p = &rig.world.params();
+    let params = crate::sim::microbes::physarum::AgentParams {
+        sensor_angle: p.sensor_angle,
+        sensor_dist: p.sensor_dist,
+        turn_angle: p.turn_angle,
+        step: p.step_len,
+        deposit: p.deposit,
+        decay: p.decay,
+    };
+    let sense = |cx: u32, cy: u32| {
+        let i = (cy * size + cx) as usize;
+        trail[i] + TEST_COUPLING * b[i]
+    };
+    let mut cpu_deposit = vec![0u32; n * n];
+    let mut expected = Vec::with_capacity(count);
+    let seeded = |i: usize| {
+        in_seed_range(
+            i as u32,
+            TEST_SEED_OFFSET,
+            TEST_SEED_COUNT,
+            AGENT_TEST_COUNT,
+        )
+    };
+    for i in 0..count {
+        if seeded(i) {
+            expected.push(([0.0; 2], 0.0)); // replacé sous le pinceau, sans dépôt
+            continue;
+        }
+        let mut state = rng[i];
+        let rnd = rand01(&mut state);
+        let (np, na) = step_agent(pos[i], angle[i], &params, size, sense, rnd);
+        let (cx, cy) = cell(np[0], np[1], size);
+        cpu_deposit[(cy * size + cx) as usize] += to_fixed(params.deposit);
+        expected.push((np, na));
+    }
+
+    let gpu_pos = read_buffer(gpu, &rig.agents.pos)?;
+    let gpu_pos: &[[f32; 2]] = bytemuck::cast_slice(&gpu_pos);
+    let gpu_angle = read_buffer(gpu, &rig.agents.angle)?;
+    let gpu_angle: &[f32] = bytemuck::cast_slice(&gpu_angle);
+    let gpu_deposit = read_buffer(gpu, &rig.trail.deposit)?;
+    let gpu_deposit: &[u32] = bytemuck::cast_slice(&gpu_deposit);
+
+    // Écart torique : 1023.9 et 0.1 sont à 0.2 l'un de l'autre.
+    let torus = |a: f32, b: f32, period: f32| {
+        let d = wrap(a - b, period);
+        d.min(period - d)
+    };
+    let mut max_error: f32 = 0.0;
+    let mut seeded_outside = 0;
+    for (i, (np, na)) in expected.iter().enumerate() {
+        if seeded(i) {
+            let dx = torus(gpu_pos[i][0], TEST_BRUSH[0], size as f32);
+            let dy = torus(gpu_pos[i][1], TEST_BRUSH[1], size as f32);
+            if (dx * dx + dy * dy).sqrt() > TEST_BRUSH[2] + 1e-3 {
+                seeded_outside += 1;
+            }
+            continue;
+        }
+        max_error = max_error
+            .max(torus(gpu_pos[i][0], np[0], size as f32))
+            .max(torus(gpu_pos[i][1], np[1], size as f32))
+            .max(torus(gpu_angle[i], *na, std::f32::consts::TAU));
+    }
+    let total = |d: &[u32]| d.iter().map(|v| u64::from(*v)).sum::<u64>();
+    Ok(AgentsOutcome {
+        max_error,
+        seeded: (0..count).filter(|i| seeded(*i)).count(),
+        seeded_outside,
+        deposit_gpu: total(gpu_deposit),
+        deposit_cpu: total(&cpu_deposit),
+        cells_differing: gpu_deposit
+            .iter()
+            .zip(&cpu_deposit)
+            .filter(|(g, c)| g != c)
+            .count(),
+    })
 }

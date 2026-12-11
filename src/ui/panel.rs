@@ -1,6 +1,8 @@
 //! Panneau egui. Les réglages ne recompilent rien : ils mettent à jour des uniforms.
 
 use crate::sim::medium::presets::PRESETS;
+use crate::sim::microbes::physarum::{AgentParams, JONES};
+use crate::sim::world::BrushMode;
 
 pub struct Settings {
     pub preset: usize,
@@ -8,7 +10,32 @@ pub struct Settings {
     pub k: f32,
     pub substeps: u32,
     pub brush_radius: f32,
+    pub brush_mode: BrushMode,
     pub paused: bool,
+    pub agents_on: bool,
+    /// Angles en degrés dans le panneau, convertis en radians pour le GPU.
+    pub sensor_angle_deg: f32,
+    pub turn_angle_deg: f32,
+    pub sensor_dist: f32,
+    pub step: f32,
+    pub deposit: f32,
+    pub decay: f32,
+    pub coupling: f32,
+    pub trail_feed: f32,
+    pub trail_gain: f32,
+}
+
+impl Settings {
+    pub fn agent_params(&self) -> AgentParams {
+        AgentParams {
+            sensor_angle: self.sensor_angle_deg.to_radians(),
+            sensor_dist: self.sensor_dist,
+            turn_angle: self.turn_angle_deg.to_radians(),
+            step: self.step,
+            deposit: self.deposit,
+            decay: self.decay,
+        }
+    }
 }
 
 impl Default for Settings {
@@ -19,7 +46,18 @@ impl Default for Settings {
             k: PRESETS[0].k,
             substeps: 16,
             brush_radius: 12.0,
+            brush_mode: BrushMode::Morphogen,
             paused: false,
+            agents_on: true,
+            sensor_angle_deg: JONES.sensor_angle.to_degrees(),
+            turn_angle_deg: JONES.turn_angle.to_degrees(),
+            sensor_dist: JONES.sensor_dist,
+            step: JONES.step,
+            deposit: JONES.deposit,
+            decay: JONES.decay,
+            coupling: 20.0,
+            trail_feed: 0.0,
+            trail_gain: 0.03,
         }
     }
 }
@@ -29,6 +67,8 @@ pub struct Stats {
     pub frame_ms: f32,
     pub gpu_medium_ms: f32,
     pub gpu_medium_steps: u32,
+    pub gpu_agents_ms: f32,
+    pub gpu_trail_ms: f32,
     pub gpu_display_ms: f32,
 }
 
@@ -37,6 +77,9 @@ pub struct Actions {
     pub params_changed: bool,
     pub reset: bool,
     pub step: bool,
+    /// Réglages Physarum ou affichage modifiés : l'uniform est à réécrire.
+    pub world_changed: bool,
+    pub agents_reset: bool,
 }
 
 fn ms(value: f32) -> String {
@@ -104,7 +147,47 @@ pub fn show(ctx: &egui::Context, s: &mut Settings, stats: &Stats) -> Actions {
                     per_step * 16.0
                 ));
             }
+            ui.label(format!(
+                "GPU agents : {}, traces : {} (par tick)",
+                ms(stats.gpu_agents_ms),
+                ms(stats.gpu_trail_ms)
+            ));
             ui.label(format!("GPU affichage : {}", ms(stats.gpu_display_ms)));
+        });
+    egui::Window::new("Physarum")
+        .default_pos([12.0, 420.0])
+        .resizable(false)
+        .show(ctx, |ui| {
+            let mut changed = false;
+            changed |= ui.checkbox(&mut s.agents_on, "agents actifs").changed();
+            ui.horizontal(|ui| {
+                ui.label("pinceau :");
+                changed |= ui
+                    .radio_value(&mut s.brush_mode, BrushMode::Morphogen, "morphogène B")
+                    .changed();
+                changed |= ui
+                    .radio_value(&mut s.brush_mode, BrushMode::Agents, "ensemencer")
+                    .changed();
+            });
+            let mut slider = |ui: &mut egui::Ui, v: &mut f32, range, text: &str| {
+                changed |= ui.add(egui::Slider::new(v, range).text(text)).changed();
+            };
+            slider(
+                ui,
+                &mut s.sensor_angle_deg,
+                5.0..=90.0,
+                "angle des capteurs (°)",
+            );
+            slider(ui, &mut s.sensor_dist, 1.0..=40.0, "distance des capteurs");
+            slider(ui, &mut s.turn_angle_deg, 5.0..=90.0, "rotation (°)");
+            slider(ui, &mut s.step, 0.2..=4.0, "pas");
+            slider(ui, &mut s.deposit, 0.5..=20.0, "dépôt");
+            slider(ui, &mut s.decay, 0.01..=0.5, "décroissance");
+            slider(ui, &mut s.coupling, 0.0..=200.0, "attrait du morphogène B");
+            slider(ui, &mut s.trail_feed, 0.0..=0.001, "traces vers B");
+            slider(ui, &mut s.trail_gain, 0.001..=0.2, "intensité des traces");
+            actions.world_changed |= changed;
+            actions.agents_reset = ui.button("replacer les agents").clicked();
         });
     actions
 }

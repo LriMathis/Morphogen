@@ -1,6 +1,9 @@
 //! `WorldParams` : le seul uniform de la simulation (règle du CLAUDE.md), réécrit au plus une fois par frame.
 //! Toutes les passes l'incluent par `world.wgsl`, préfixé à leur source au démarrage.
 
+use super::medium::gray_scott::Params;
+use super::microbes::physarum::AgentParams;
+
 /// Source WGSL de la structure, à préfixer aux shaders qui lisent `world`.
 pub const WORLD_WGSL: &str = include_str!("world.wgsl");
 
@@ -49,6 +52,90 @@ pub struct WorldParams {
     pub aspect_y: f32,
     pub trail_gain: f32,
     pub _pad: f32,
+}
+
+impl WorldParams {
+    pub fn set_medium(&mut self, p: &Params) {
+        self.f = p.f;
+        self.k = p.k;
+        self.da = p.da;
+        self.db = p.db;
+        self.dt = p.dt;
+    }
+
+    pub fn set_agents(&mut self, p: &AgentParams) {
+        self.sensor_angle = p.sensor_angle;
+        self.sensor_dist = p.sensor_dist;
+        self.turn_angle = p.turn_angle;
+        self.step_len = p.step;
+        self.deposit = p.deposit;
+        self.decay = p.decay;
+    }
+}
+
+/// L'uniform et sa copie CPU ; `upload` l'écrit au plus une fois par frame, et seulement s'il a changé.
+pub struct World {
+    params: WorldParams,
+    buffer: wgpu::Buffer,
+    dirty: bool,
+}
+
+impl World {
+    pub fn new(device: &wgpu::Device) -> Self {
+        Self {
+            params: WorldParams::default(),
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("world"),
+                size: std::mem::size_of::<WorldParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            dirty: true,
+        }
+    }
+
+    pub fn params(&self) -> &WorldParams {
+        &self.params
+    }
+
+    /// Accès en écriture : marque l'uniform à renvoyer.
+    pub fn edit(&mut self) -> &mut WorldParams {
+        self.dirty = true;
+        &mut self.params
+    }
+
+    pub fn upload(&mut self, queue: &wgpu::Queue) {
+        if self.dirty {
+            queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&self.params));
+            self.dirty = false;
+        }
+    }
+
+    pub fn buffer(&self) -> &wgpu::Buffer {
+        &self.buffer
+    }
+}
+
+/// Module WGSL précédé de la structure `World` (au démarrage seulement).
+pub fn shader_module(device: &wgpu::Device, label: &str, body: &str) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(format!("{WORLD_WGSL}\n{body}").into()),
+    })
+}
+
+/// Entrée de layout pour l'uniform du monde (binding 0 de chaque passe).
+pub fn world_layout_entry(visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
 }
 
 #[cfg(test)]

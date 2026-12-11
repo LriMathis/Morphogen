@@ -1,13 +1,9 @@
-// Affichage du milieu : triangle plein écran, carré de simulation centré (mode « contain »), palette sur B.
+// Affichage : triangle plein écran, carré de simulation centré (mode « contain »), palette sur B,
+// traces de Physarum en lueur additive. `world` (binding 0) vient de world.wgsl.
 
-struct View {
-  aspect: vec2f, // facteur qui ramène les UV écran dans le carré de simulation
-  _pad: vec2f,
-};
-
-@group(0) @binding(0) var state: texture_2d<f32>;
-@group(0) @binding(1) var samp: sampler;
-@group(0) @binding(2) var<uniform> view: View;
+@group(0) @binding(1) var state: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+@group(0) @binding(3) var<storage, read> trail: array<f32>;
 
 struct VsOut {
   @builtin(position) pos: vec4f,
@@ -32,9 +28,15 @@ fn palette(t: f32) -> vec3f {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4f {
-  let suv = (in.uv - 0.5) * view.aspect + 0.5;
-  let s = textureSampleLevel(state, samp, suv, 0.0).zw; // morphogènes A, B
+  let suv = (in.uv - 0.5) * vec2f(world.aspect_x, world.aspect_y) + 0.5;
   let inside = all(suv >= vec2f(0.0)) && all(suv <= vec2f(1.0));
-  let color = palette(clamp(s.y * 3.0, 0.0, 1.0));
+  let s = textureSampleLevel(state, samp, suv, 0.0).zw; // morphogènes A, B
+  var color = palette(clamp(s.y * 3.0, 0.0, 1.0));
+
+  let size = textureDimensions(state).x;
+  let c = min(vec2u(clamp(suv, vec2f(0.0), vec2f(1.0)) * f32(size)), vec2u(size - 1u));
+  let t = trail[c.y * size + c.x];
+  color += vec3f(1.0, 0.62, 0.22) * (1.0 - exp(-world.trail_gain * t));
+
   return vec4f(select(vec3f(0.01, 0.012, 0.016), color, inside), 1.0);
 }
