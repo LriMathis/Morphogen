@@ -192,9 +192,40 @@ Une étape = une branche `feature/...` et une PR. Ne pas commencer l'étape suiv
 - Livrables : pinceaux nutriment, toxine et gomme ; sauvegarde et chargement des paramètres dans un fichier de preset (format à décider au début de l'étape) ; capture PNG ; graine aléatoire fixée.
 - Fait quand : `cargo test` passe (aller-retour fichier vers paramètres) ; un preset sauvegardé puis rechargé redonne la même expérience.
 
-### Pour aller plus loin (hors MVP)
-Bactéries à génome, tissus et différenciation, couplages (compétition, toxines, chaleur), profondeur de champ, vidéo, inspecteur d'agent ;
-automates cellulaires neuronaux (Growing NCA) ; Lenia ; monde 3D en tranches.
+### Au-delà du MVP
+Mêmes règles que pour les étapes 1 à 4. Une PR vers `main` par étape ; une branche partie d'une étape pas encore fusionnée
+est rebasée sur `main` après la fusion de la précédente, avant la relecture humaine.
+
+### Étape 5 : Bactéries à génome
+- Objectif : des colonies qui se nourrissent, se divisent, mutent et meurent.
+- Livrables : course et culbute guidée par le nutriment ; métabolisme (manger, se diviser, mourir, toxine) ; génome de 8 gènes
+  muté à la division ; couleur de lignée ; population variable (compteur `alive`, liste libre, dispatch indirect) ; pinceau
+  d'ensemencement ; référence CPU testée.
+- Fait quand : `cargo test` passe ; des bactéries ensemencées croissent sur le nutriment et meurent dans la toxine ; les lignées
+  colorées sont visibles ; moins de 4 ms GPU pour 1 M de bactéries.
+
+### Étape 6 : Grille spatiale et tissus
+- Objectif : un organisme qui pousse depuis une cellule souche.
+- Livrables : grille spatiale reconstruite à chaque pas (comptage atomique, préfixe parallèle, dispersion) ; répulsion entre
+  bactéries ; cellules de tissu (disques mous, adhésion, division orientée par le gradient de A, trois types par le modèle du
+  drapeau français, sécrétion de morphogène, apoptose) ; rendu en disques SDF avec membrane.
+- Fait quand : `cargo test` passe ; un organisme montre au moins trois types ; moins de 2 ms pour 20 000 cellules.
+
+### Étape 7 : Couplages et chaleur
+- Objectif : des couches qui interagissent.
+- Livrables : les tissus consomment le nutriment ; les traces de Physarum guident les bactéries coopératives ; les tissus
+  sécrètent de la toxine au contact des bactéries ; pinceau chaleur (seconde texture du milieu) qui accélère les réactions et
+  la mutation.
+- Fait quand : `cargo test` passe ; chaque couplage est démontrable par un preset.
+
+### Étape 8 : Microscope avancé et outils
+- Objectif : observer et mesurer.
+- Livrables : profondeur de champ (molette + Maj) ; vidéo en suite de PNG ; inspecteur d'agent (clic, lecture `map_async`) ;
+  courbes de population sur 60 s.
+- Fait quand : `cargo test` passe ; post-traitement sous 2 ms avec la profondeur de champ ; l'inspecteur ne bloque jamais la boucle.
+
+### Hors feuille de route
+Automates cellulaires neuronaux (Growing NCA) ; Lenia ; monde 3D en tranches.
 
 ## Méthode de vibe coding
 - Dans chaque étape : (1) version minimale aux paramètres en dur ; (2) interaction ; (3) panneau et presets ; (4) mesure et optimisation jusqu'au budget ; (5) nettoyage et typecheck.
@@ -247,3 +278,4 @@ automates cellulaires neuronaux (Growing NCA) ; Lenia ; monde 3D en tranches.
 - 11/12 : presets au format texte « clé = valeur » (`presets/<nom>.morpho`, ligne `format = morphogen-1`) lus et écrits à la main, et PNG encodé à la main sans compression : aucune dépendance nouvelle (origine : choix de l'utilisateur au début de l'étape 4).
 - 11/12 : le canal G du milieu porte la toxine (l'oxygène n'est pas modélisé au MVP) ; R est le nutriment, qui module le feed local (origine : plan de l'étape 4).
 - 11/12 : un preset enregistre la graine et les réglages, pas les traits de pinceau : il rejoue l'expérience à l'identique jusqu'au premier trait ; le self-test le vérifie au bit près (origine : plan de l'étape 4).
+- 11/12 : les extensions hors MVP deviennent les étapes 5 à 8, enchaînées une PR à la fois (origine : demande de l'utilisateur après le MVP).
