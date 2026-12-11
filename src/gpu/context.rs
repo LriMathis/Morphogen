@@ -1,14 +1,17 @@
 //! Instance, adaptateur et device wgpu. La surface (fenêtre) est optionnelle : le self-test s'en passe.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::adapter::pick_adapter;
+use super::adapter::pick_for_surface;
 
 pub struct Gpu {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub timestamps: bool,
+    /// Levé par le callback de perte de device ; lu par la boucle de frame.
+    pub lost: Arc<AtomicBool>,
 }
 
 /// Instance avec les backends natifs (Vulkan sous Linux). `display` est requis pour créer une surface.
@@ -30,14 +33,13 @@ impl Gpu {
         surface: Option<&wgpu::Surface<'_>>,
     ) -> Result<Self, String> {
         let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::PRIMARY));
-        let types: Vec<wgpu::DeviceType> = adapters
+        let types: Vec<wgpu::DeviceType> =
+            adapters.iter().map(|a| a.get_info().device_type).collect();
+        let compatible: Vec<bool> = adapters
             .iter()
-            .map(|a| match surface {
-                Some(s) if !a.is_surface_supported(s) => wgpu::DeviceType::Cpu, // exclu
-                _ => a.get_info().device_type,
-            })
+            .map(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
             .collect();
-        let index = pick_adapter(&types)?;
+        let index = pick_for_surface(&types, &compatible)?;
         let adapter = adapters
             .into_iter()
             .nth(index)
@@ -61,12 +63,26 @@ impl Gpu {
             eprintln!("Erreur wgpu : {error}");
         }));
 
+        let lost = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&lost);
+        device.set_device_lost_callback(move |reason, message| {
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                eprintln!("Device GPU perdu ({reason:?}) : {message}");
+                flag.store(true, Ordering::Release);
+            }
+        });
+
         Ok(Self {
             adapter,
             device,
             queue,
             timestamps,
+            lost,
         })
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
     }
 
     pub fn adapter_name(&self) -> String {

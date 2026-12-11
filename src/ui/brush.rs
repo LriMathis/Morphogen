@@ -68,4 +68,28 @@ mod tests {
             (1024.0, 1024.0)
         );
     }
+    #[test]
+    fn bords_du_carre_en_portrait() {
+        // 800 x 1600 : le carré occupe y de 400 à 1200.
+        assert_eq!(screen_to_sim(0.0, 400.0, 800, 1600, 1024), (0.0, 0.0));
+        assert_eq!(
+            screen_to_sim(800.0, 1200.0, 800, 1600, 1024),
+            (1024.0, 1024.0)
+        );
+    }
+
+    #[test]
+    fn survol_sans_clic_ne_reveille_pas_le_gpu() {
+        let mut b = Brush::default();
+        b.on_cursor(10.0, 10.0, 100, 100, 100);
+        assert!(!b.changed);
+        b.set_active(true);
+        assert!(b.changed);
+        b.changed = false;
+        b.on_cursor(20.0, 20.0, 100, 100, 100);
+        assert!(b.changed);
+        b.changed = false;
+        b.set_active(true); // déjà actif : rien à envoyer
+        assert!(!b.changed);
+    }
 }

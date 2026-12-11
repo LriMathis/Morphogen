@@ -28,6 +28,7 @@ pub struct Stats {
     pub adapter: String,
     pub frame_ms: f32,
     pub gpu_medium_ms: f32,
+    pub gpu_medium_steps: u32,
     pub gpu_display_ms: f32,
 }
 
@@ -90,7 +91,19 @@ pub fn show(ctx: &egui::Context, s: &mut Settings, stats: &Stats) -> Actions {
             ui.separator();
             ui.label(format!("adaptateur : {}", stats.adapter));
             ui.label(format!("frame : {}", ms(stats.frame_ms)));
-            ui.label(format!("GPU milieu : {}", ms(stats.gpu_medium_ms)));
+            ui.label(format!(
+                "GPU milieu : {} pour {} sous-pas",
+                ms(stats.gpu_medium_ms),
+                stats.gpu_medium_steps
+            ));
+            if stats.gpu_medium_steps > 0 && !stats.gpu_medium_ms.is_nan() {
+                let per_step = stats.gpu_medium_ms / stats.gpu_medium_steps as f32;
+                ui.label(format!(
+                    "soit {:.3} ms / sous-pas, {:.2} ms pour 16",
+                    per_step,
+                    per_step * 16.0
+                ));
+            }
             ui.label(format!("GPU affichage : {}", ms(stats.gpu_display_ms)));
         });
     actions

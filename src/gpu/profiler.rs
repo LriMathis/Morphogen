@@ -22,7 +22,10 @@ pub struct Profiler {
     frame: u32,
     copied: bool,
     state: Arc<AtomicU8>,
+    pending_steps: u32,
     pub compute_ms: f32,
+    /// Nombre de sous-pas de la frame mesurée par `compute_ms`.
+    pub compute_steps: u32,
     pub display_ms: f32,
 }
 
@@ -54,7 +57,9 @@ impl Profiler {
             frame: 0,
             copied: false,
             state: Arc::new(AtomicU8::new(IDLE)),
+            pending_steps: 0,
             compute_ms: f32::NAN,
+            compute_steps: 0,
             display_ms: f32::NAN,
         }
     }
@@ -80,12 +85,16 @@ impl Profiler {
     }
 
     /// Après les passes, avant `finish()` : copie les horodatages si le tampon de lecture est libre.
-    pub fn resolve(&mut self, encoder: &mut wgpu::CommandEncoder) {
+    /// Seules les frames qui calculent (`steps > 0`) sont échantillonnées, pour que la mesure ait un sens.
+    pub fn resolve(&mut self, encoder: &mut wgpu::CommandEncoder, steps: u32) {
         self.frame = self.frame.wrapping_add(1);
         let Some(q) = &self.queries else { return };
-        if self.state.load(Ordering::Acquire) != IDLE || !self.frame.is_multiple_of(READ_EVERY) {
+        let due = self.frame >= READ_EVERY;
+        if self.state.load(Ordering::Acquire) != IDLE || !due || steps == 0 {
             return;
         }
+        self.frame = 0;
+        self.pending_steps = steps;
         encoder.resolve_query_set(&q.set, 0..QUERY_COUNT, &q.resolve, 0);
         encoder.copy_buffer_to_buffer(&q.resolve, 0, &q.read, 0, u64::from(QUERY_COUNT) * 8);
         self.copied = true;
@@ -117,6 +126,7 @@ impl Profiler {
                     }
                 };
                 self.compute_ms = ms(t[0], t[1]);
+                self.compute_steps = self.pending_steps;
                 self.display_ms = ms(t[2], t[3]);
             }
             q.read.unmap();

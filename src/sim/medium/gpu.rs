@@ -4,7 +4,7 @@
 use super::gray_scott::Params;
 
 const WORKGROUP: u32 = 8;
-/// Format de l'état affiché : demi-précision, filtrable (règle 4 du CLAUDE.md).
+/// Format de l'état affiché : demi-précision, filtrable (règle 6 du CLAUDE.md).
 pub const STATE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

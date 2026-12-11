@@ -79,7 +79,10 @@ struct State {
     last: Instant,
     frames: u32,
     frame_accum_ms: f64,
-    minimized: bool,
+    /// Taille nulle (réduite sous X11) ou fenêtre masquée (Wayland) : on ne dessine pas.
+    zero_size: bool,
+    occluded: bool,
+    surface_error_logged: bool,
 }
 
 impl State {
@@ -102,9 +105,17 @@ impl State {
         let mut config = surface
             .get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
             .ok_or("surface incompatible avec l'adaptateur")?;
-        // Format non sRGB : la palette est définie en valeurs d'affichage directes.
+        // Format 8 bits non sRGB : la palette est définie en valeurs d'affichage directes.
         let caps = surface.get_capabilities(&gpu.adapter);
-        if let Some(format) = caps.formats.iter().find(|f| !f.is_srgb()) {
+        let preferred = [
+            wgpu::TextureFormat::Bgra8Unorm,
+            wgpu::TextureFormat::Rgba8Unorm,
+        ];
+        if let Some(format) = preferred
+            .iter()
+            .find(|f| caps.formats.contains(f))
+            .or_else(|| caps.formats.iter().find(|f| !f.is_srgb()))
+        {
             config.format = *format;
         }
         config.present_mode = wgpu::PresentMode::Fifo;
@@ -134,6 +145,7 @@ impl State {
             adapter: gpu.adapter_name(),
             frame_ms: f32::NAN,
             gpu_medium_ms: f32::NAN,
+            gpu_medium_steps: 0,
             gpu_display_ms: f32::NAN,
         };
         println!("Morphogen : {}", stats.adapter);
@@ -158,7 +170,9 @@ impl State {
             last: Instant::now(),
             frames: 0,
             frame_accum_ms: 0.0,
-            minimized: false,
+            zero_size: false,
+            occluded: false,
+            surface_error_logged: false,
         })
     }
 
@@ -168,8 +182,8 @@ impl State {
         match event {
             WindowEvent::CloseRequested => return false,
             WindowEvent::Resized(size) => {
-                self.minimized = size.width == 0 || size.height == 0;
-                if !self.minimized {
+                self.zero_size = size.width == 0 || size.height == 0;
+                if !self.zero_size {
                     self.config.width = size.width;
                     self.config.height = size.height;
                     self.surface.configure(&self.gpu.device, &self.config);
@@ -210,16 +224,33 @@ impl State {
                     SIM_SIZE,
                 );
             }
-            WindowEvent::RedrawRequested if !self.minimized => {
-                self.frame();
-                self.window.request_redraw();
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                if !occluded {
+                    self.last = Instant::now(); // pas de rattrapage du temps passé masqué
+                    self.window.request_redraw();
+                }
+            }
+            // Bouton relâché hors de la fenêtre ou perte de focus : le pinceau ne doit pas rester actif.
+            WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
+                self.brush.set_active(false)
+            }
+            WindowEvent::RedrawRequested if !self.zero_size && !self.occluded => {
+                if self.gpu.is_lost() {
+                    eprintln!("Morphogen : le GPU a été perdu, fermeture. Relancer l'application.");
+                    return false;
+                }
+                if self.frame() {
+                    self.window.request_redraw();
+                }
             }
             _ => {}
         }
         true
     }
 
-    fn frame(&mut self) {
+    /// Calcule et affiche une frame ; renvoie false s'il ne faut pas redemander de redraw tout de suite.
+    fn frame(&mut self) -> bool {
         let now = Instant::now();
         let elapsed_ms = now.duration_since(self.last).as_secs_f64() * 1000.0;
         self.last = now;
@@ -256,17 +287,37 @@ impl State {
         self.clock.paused = self.settings.paused;
         let ticks = self.clock.advance(elapsed_ms);
 
+        // Textures d'egui appliquées avant l'image : si l'acquisition échoue, l'atlas de polices
+        // ne doit pas être perdu (une mise à jour partielle sans allocation fait paniquer egui-wgpu).
+        for (id, deltas) in &output.textures_delta.set {
+            for delta in deltas {
+                self.egui_renderer
+                    .update_texture(&self.gpu.device, &self.gpu.queue, *id, delta);
+            }
+        }
+        for id in &output.textures_delta.free {
+            self.egui_renderer.free_texture(id);
+        }
+
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.gpu.device, &self.config);
-                return;
+                return true;
             }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return,
+            wgpu::CurrentSurfaceTexture::Timeout => return true,
+            // Masquée : on attend l'événement Occluded(false) au lieu de boucler à vide.
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                self.occluded = true;
+                return false;
+            }
             wgpu::CurrentSurfaceTexture::Validation => {
-                eprintln!("Erreur de validation de la surface");
-                return;
+                if !self.surface_error_logged {
+                    eprintln!("Erreur de validation de la surface (signalée une seule fois)");
+                    self.surface_error_logged = true;
+                }
+                return true;
             }
         };
         let target = frame.texture.create_view(&Default::default());
@@ -274,22 +325,17 @@ impl State {
         let paint_jobs = self
             .egui_ctx
             .tessellate(output.shapes, output.pixels_per_point);
-        for (id, deltas) in &output.textures_delta.set {
-            for delta in deltas {
-                self.egui_renderer
-                    .update_texture(&self.gpu.device, &self.gpu.queue, *id, delta);
-            }
-        }
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [self.config.width, self.config.height],
             pixels_per_point: output.pixels_per_point,
         };
 
+        let steps = ticks * self.settings.substeps;
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         self.medium.encode(
             &self.gpu.queue,
             &mut encoder,
-            ticks * self.settings.substeps,
+            steps,
             self.profiler.compute_writes(),
         );
         self.display.encode(
@@ -323,7 +369,7 @@ impl State {
                 .forget_lifetime();
             self.egui_renderer.render(&mut pass, &paint_jobs, &screen);
         }
-        self.profiler.resolve(&mut encoder);
+        self.profiler.resolve(&mut encoder, steps);
         // Un seul submit par frame (les tampons d'egui passent dans le même appel).
         self.gpu.queue.submit(
             egui_commands
@@ -333,19 +379,18 @@ impl State {
         self.window.pre_present_notify();
         self.gpu.queue.present(frame);
         self.profiler.after_submit(&self.gpu.device);
-        for id in &output.textures_delta.free {
-            self.egui_renderer.free_texture(id);
-        }
 
         self.frames += 1;
         self.frame_accum_ms += elapsed_ms;
         if self.frames == STATS_EVERY {
             self.stats.frame_ms = (self.frame_accum_ms / f64::from(self.frames)) as f32;
             self.stats.gpu_medium_ms = self.profiler.compute_ms;
+            self.stats.gpu_medium_steps = self.profiler.compute_steps;
             self.stats.gpu_display_ms = self.profiler.display_ms;
             self.frames = 0;
             self.frame_accum_ms = 0.0;
         }
+        true
     }
 }
 

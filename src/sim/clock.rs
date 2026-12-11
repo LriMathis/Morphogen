@@ -29,6 +29,8 @@ impl FixedClock {
             self.accumulator = 0.0;
             return u32::from(std::mem::take(&mut self.step_requested));
         }
+        // Hors pause, une demande de pas-à-pas n'a pas de sens : elle est abandonnée.
+        self.step_requested = false;
         // Temps négatif ou NaN : compté comme nul pour ne jamais corrompre l'accumulateur.
         if elapsed_ms > 0.0 {
             self.accumulator += elapsed_ms;
@@ -96,5 +98,13 @@ mod tests {
         let mut c = clock();
         assert_eq!(c.advance(f64::NAN), 0);
         assert_eq!(c.advance(16.7), 1);
+    }
+    #[test]
+    fn pas_a_pas_demande_hors_pause_ne_laisse_pas_de_pas_fantome() {
+        let mut c = clock();
+        c.request_step();
+        assert_eq!(c.advance(16.7), 1); // pas normal, la demande est consommée
+        c.paused = true;
+        assert_eq!(c.advance(0.0), 0);
     }
 }
