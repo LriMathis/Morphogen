@@ -10,8 +10,6 @@ pub const CAPACITY: u32 = 1 << 20;
 pub const SEED_ENERGY: f32 = 0.5;
 /// Gain de la chimiotaxie : une hausse de nutriment de 1/CHEMO_GAIN par pas suffit à freiner la culbute.
 pub const CHEMO_GAIN: f32 = 50.0;
-/// Niveau de base du nutriment (valeur de repos de R) : seul l'excédent nourrit les bactéries.
-pub const BASAL_NUTRIENT: f32 = 1.0;
 /// Virgule fixe de la consommation de nutriment (comme le dépôt de Physarum).
 pub const CONSUME_SCALE: f32 = 4096.0;
 
@@ -141,6 +139,7 @@ pub fn step_bacterium(
     rng: &mut u32,
 ) -> (Bacterium, Fate, f32) {
     let t = traits(b.genome);
+    // `nutrient` est l'excédent au-dessus du niveau de base (canal R) : lui seul nourrit.
     let r = nutrient.max(0.0);
     let p_tumble = tumble_probability(&t, r - b.memory);
     // Trois tirages à chaque pas, toujours dans cet ordre (comme bacteria.wgsl).
@@ -157,7 +156,7 @@ pub fn step_bacterium(
         wrap(b.pos[0] + t.speed * angle.cos(), s),
         wrap(b.pos[1] + t.speed * angle.sin(), s),
     ];
-    let eaten = t.efficiency * (r - BASAL_NUTRIENT).max(0.0);
+    let eaten = t.efficiency * r;
     let energy = b.energy + eaten - p.move_cost * t.speed;
     let fate = if roll_toxin < toxin * (1.0 - t.resistance) || energy <= 0.0 {
         Fate::Die
@@ -178,6 +177,59 @@ pub fn step_bacterium(
 
 // Modèle CPU de la liste libre, vérifié par `cargo test` ; le self-test contrôle ses invariants sur GPU.
 #[cfg_attr(not(test), allow(dead_code))]
+/// Mélange de l'état aléatoire de l'enfant (= bacteria.wgsl).
+pub const CHILD_RNG_MIX: u32 = 0x9E37_79B9;
+
+/// Division (passe des naissances) : `parent` est l'état après sa mise à jour, `rng` son état aléatoire.
+/// Renvoie le parent (énergie divisée par deux), l'enfant (même position, angle opposé, génome muté,
+/// mémoire héritée) et les états aléatoires de l'enfant et du parent.
+pub fn divide(parent: &Bacterium, rate: f32, rng: u32) -> (Bacterium, Bacterium, u32, u32) {
+    let mut state = rng;
+    let genome = mutate(parent.genome, rate, &mut state);
+    let energy = parent.energy * 0.5;
+    let child = Bacterium {
+        pos: parent.pos,
+        angle: wrap(parent.angle + std::f32::consts::PI, std::f32::consts::TAU),
+        energy,
+        genome,
+        memory: parent.memory,
+    };
+    (
+        Bacterium { energy, ..*parent },
+        child,
+        state ^ CHILD_RNG_MIX,
+        state,
+    )
+}
+
+/// Bactérie semée par le pinceau : rang `k` dans le tick, sel de la frame, emplacement reçu (différent à
+/// chaque tick, d'où des bactéries différentes même avec le même sel), pinceau (x, y, rayon).
+pub fn seed(k: u32, salt: u32, slot: u32, brush: [f32; 3], size: u32) -> (Bacterium, u32) {
+    let mut rng = (k + 1).wrapping_mul(2_654_435_761)
+        ^ salt.wrapping_mul(2_246_822_519)
+        ^ slot.wrapping_mul(374_761_393);
+    let radius = brush[2] * rand01(&mut rng).sqrt();
+    let t = std::f32::consts::TAU * rand01(&mut rng);
+    let s = size as f32;
+    let pos = [
+        wrap(brush[0] + radius * t.cos(), s),
+        wrap(brush[1] + radius * t.sin(), s),
+    ];
+    let hue = ((rand01(&mut rng) * 16.0) as u32).min(15);
+    let genome = with_gene(DEFAULT_GENOME, HUE, hue);
+    let angle = std::f32::consts::TAU * rand01(&mut rng);
+    (
+        Bacterium {
+            pos,
+            angle,
+            energy: SEED_ENERGY,
+            genome,
+            memory: 0.0,
+        },
+        rng,
+    )
+}
+
 /// Simulation CPU de la liste libre du GPU : les morts empilent dans la passe de mise à jour, les
 /// naissances dépilent dans une passe distincte, sans course.
 #[derive(Clone, Debug)]
@@ -289,18 +341,18 @@ mod tests {
 
     #[test]
     fn nutrition_proportionnelle_a_l_excedent_de_nutriment() {
-        // Seul l'excédent au-dessus du niveau de base nourrit : le fond de la boîte (R = 1) n'est pas
-        // de la nourriture, seules les sources posées au pinceau le sont.
+        // Le canal R porte l'excédent de nutriment au-dessus du niveau de base (0 au repos) : seules les
+        // sources posées au pinceau nourrissent, le fond de la boîte non.
         let t = traits(DEFAULT_GENOME);
         let eat =
-            |r: f32| step_bacterium(&bacterium(DEFAULT_GENOME, 1.0), r, 0.0, &PARAMS, 64, &mut 1).2;
-        assert_eq!(eat(BASAL_NUTRIENT), 0.0);
-        assert_eq!(eat(0.5), 0.0);
-        assert!((eat(1.5) - 0.5 * t.efficiency).abs() < 1e-6, "{}", eat(1.5));
-        assert!((eat(2.0) - 2.0 * eat(1.5)).abs() < 1e-6);
+            |e: f32| step_bacterium(&bacterium(DEFAULT_GENOME, 1.0), e, 0.0, &PARAMS, 64, &mut 1).2;
+        assert_eq!(eat(0.0), 0.0);
+        assert_eq!(eat(-0.5), 0.0);
+        assert!((eat(0.5) - 0.5 * t.efficiency).abs() < 1e-6, "{}", eat(0.5));
+        assert!((eat(1.0) - 2.0 * eat(0.5)).abs() < 1e-6);
         let (b, _, _) = step_bacterium(
             &bacterium(DEFAULT_GENOME, 1.0),
-            1.5,
+            0.5,
             0.0,
             &PARAMS,
             64,
@@ -308,13 +360,54 @@ mod tests {
         );
         let expected = 1.0 + 0.5 * t.efficiency - PARAMS.move_cost * t.speed;
         assert!((b.energy - expected).abs() < 1e-6, "{}", b.energy);
-        assert_eq!(b.memory, 1.5);
+        assert_eq!(b.memory, 0.5);
+    }
+
+    #[test]
+    fn division_energie_partagee_enfant_oppose_et_mute() {
+        let parent = Bacterium {
+            pos: [5.0, 6.0],
+            angle: 1.0,
+            energy: 2.0,
+            genome: DEFAULT_GENOME,
+            memory: 0.3,
+        };
+        let (p, child, child_rng, parent_rng) = divide(&parent, 0.0, 42);
+        assert_eq!((p.energy, child.energy), (1.0, 1.0));
+        assert_eq!(child.pos, parent.pos);
+        assert!((child.angle - (1.0 + std::f32::consts::PI)).abs() < 1e-6);
+        assert_eq!((child.genome, child.memory), (DEFAULT_GENOME, 0.3)); // sans mutation
+        assert_eq!(child_rng, parent_rng ^ CHILD_RNG_MIX);
+        let mut s = 42;
+        let _ = mutate(DEFAULT_GENOME, 0.0, &mut s);
+        assert_eq!(parent_rng, s); // le parent a consommé les tirages de la mutation
+        let (_, mutated, ..) = divide(&parent, 1.0, 42);
+        assert_ne!(mutated.genome, DEFAULT_GENOME);
+    }
+
+    #[test]
+    fn ensemencement_dans_le_disque_avec_energie_de_depart() {
+        for k in 0..50 {
+            let (b, _) = seed(k, 7, 100 + k, [30.0, 40.0, 10.0], 128);
+            let d = ((b.pos[0] - 30.0).powi(2) + (b.pos[1] - 40.0).powi(2)).sqrt();
+            assert!(d <= 10.0 + 1e-4, "{d}");
+            assert_eq!(b.energy, SEED_ENERGY);
+            assert_eq!(
+                b.genome & !(0xF << (4 * HUE)),
+                DEFAULT_GENOME & !(0xF << (4 * HUE))
+            );
+        }
+        // Le même rang k dans deux ticks (emplacements différents) ne donne pas la même bactérie.
+        assert_ne!(
+            seed(3, 7, 10, [30.0, 40.0, 10.0], 128).0,
+            seed(3, 7, 11, [30.0, 40.0, 10.0], 128).0
+        );
     }
 
     #[test]
     fn deplacement_a_la_vitesse_du_genome() {
         let t = traits(DEFAULT_GENOME);
-        // Tumble de base minimal et nutriment croissant : on vérifie seulement la distance parcourue.
+        // La distance parcourue ne dépend pas de la culbute (seul l'angle change) : elle vaut la vitesse.
         let (b, _, _) = step_bacterium(
             &bacterium(DEFAULT_GENOME, 1.0),
             1.0,
@@ -376,9 +469,12 @@ mod tests {
         let got: Vec<u32> = second.iter().flatten().copied().collect();
         assert_eq!(got.len(), 5, "8 places : 3 vivantes, 5 libres"); // une naissance annulée
         assert!(second.iter().any(Option::is_none));
-        let mut all: Vec<u32> = (0..8).filter(|&i| pool.alive[i as usize]).collect();
-        all.dedup();
-        assert_eq!(all.len(), 8);
+        // Les 5 nouvelles places sont distinctes et toutes étaient libres : 3 survivantes + 5 = 8.
+        let mut new_slots = got.clone();
+        new_slots.sort_unstable();
+        new_slots.dedup();
+        assert_eq!(new_slots.len(), 5);
+        assert!(new_slots.iter().all(|s| ![0, 2, 4].contains(s)));
         assert_eq!(pool.alive_count(), 8);
         assert!(pool.free.is_empty());
         assert_eq!(pool.high_water, 8);

@@ -20,6 +20,7 @@ const READ_EVERY: u32 = 15;
 const IDLE: u8 = 0;
 const MAPPING: u8 = 1;
 const READY: u8 = 2;
+const FAILED: u8 = 3;
 
 fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
@@ -56,6 +57,7 @@ pub struct Bacteria {
     copied: bool,
     /// Dernière population relue (peut avoir quelques frames de retard).
     pub alive: u32,
+    read_error_logged: bool,
 }
 
 impl Bacteria {
@@ -208,6 +210,7 @@ impl Bacteria {
             frame: 0,
             copied: false,
             alive: 0,
+            read_error_logged: false,
         }
     }
 
@@ -302,10 +305,22 @@ impl Bacteria {
             self.read
                 .slice(..)
                 .map_async(wgpu::MapMode::Read, move |result| {
-                    state.store(if result.is_ok() { READY } else { IDLE }, Ordering::Release);
+                    state.store(
+                        if result.is_ok() { READY } else { FAILED },
+                        Ordering::Release,
+                    );
                 });
         }
         let _ = device.poll(wgpu::PollType::Poll);
+        if self.read_state.load(Ordering::Acquire) == FAILED {
+            if !self.read_error_logged {
+                eprintln!(
+                    "Relecture de la population des bactéries impossible (signalé une seule fois)"
+                );
+                self.read_error_logged = true;
+            }
+            self.read_state.store(IDLE, Ordering::Release);
+        }
         if self.read_state.load(Ordering::Acquire) == READY {
             if let Ok(data) = self.read.slice(..).get_mapped_range() {
                 self.alive = bytemuck::cast_slice::<u8, u32>(&data)[0];

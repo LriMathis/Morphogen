@@ -25,6 +25,7 @@ pub struct Medium {
     pub current: usize,
     bind_groups: [wgpu::BindGroup; 2],
     step_pipeline: wgpu::ComputePipeline,
+    nutrient_pipeline: wgpu::ComputePipeline,
     init_pipeline: wgpu::ComputePipeline,
     groups: u32,
     pending_init: bool,
@@ -115,6 +116,7 @@ impl Medium {
             })
         };
         let step_pipeline = make_pipeline("step_main");
+        let nutrient_pipeline = make_pipeline("nutrient_main");
         let init_pipeline = make_pipeline("init_main");
 
         let make_texture = || {
@@ -175,6 +177,7 @@ impl Medium {
             current: 0,
             bind_groups,
             step_pipeline,
+            nutrient_pipeline,
             init_pipeline,
             groups: size.div_ceil(WORKGROUP),
             pending_init: true,
@@ -190,7 +193,8 @@ impl Medium {
         &self.textures[self.current]
     }
 
-    /// Enregistre la réinitialisation éventuelle puis `steps` pas, dans une seule passe de calcul.
+    /// Un tick : réinitialisation éventuelle, passe nutriment (si `steps` > 0), puis `steps` sous-pas, dans une
+    /// seule passe de calcul.
     pub fn encode(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -209,6 +213,11 @@ impl Medium {
             self.pending_init = false;
         }
         if steps > 0 {
+            // Passe nutriment du tick, puis les sous-pas.
+            pass.set_pipeline(&self.nutrient_pipeline);
+            pass.set_bind_group(0, &self.bind_groups[self.current], &[]);
+            pass.dispatch_workgroups(self.groups, self.groups, 1);
+            self.current = 1 - self.current;
             pass.set_pipeline(&self.step_pipeline);
             for _ in 0..steps {
                 pass.set_bind_group(0, &self.bind_groups[self.current], &[]);

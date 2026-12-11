@@ -24,7 +24,6 @@ const CAPACITY: u32 = 1048576u;     // = CAPACITY de bacteria.rs
 const SEED_ENERGY: f32 = 0.5;       // = SEED_ENERGY
 const CHEMO_GAIN: f32 = 50.0;       // = CHEMO_GAIN
 const CONSUME_SCALE: f32 = 4096.0;  // = CONSUME_SCALE
-const BASAL_NUTRIENT: f32 = 1.0;    // = BASAL_NUTRIENT : seul l'excédent nourrit
 const DEFAULT_GENOME: u32 = 0x88888888u;
 const COLOR_SCALE: f32 = 256.0;     // = optics::COLOR_SCALE
 
@@ -122,7 +121,7 @@ fn update(@builtin(global_invocation_id) gid: vec3u) {
   let roll_toxin = rand01(&rng);
   let angle = select(st.z, TAU * roll_angle, roll_tumble < p_tumble);
   let pos = vec2f(wrapf(st.x + speed * cos(angle), s), wrapf(st.y + speed * sin(angle), s));
-  let eaten = efficiency * max(r - BASAL_NUTRIENT, 0.0);
+  let eaten = efficiency * r; // r : excédent de nutriment (canal R), lui seul nourrit
   let energy = st.w + eaten - world.bact_move_cost * speed;
   atomicAdd(&consumed[c.y * size + c.x], u32(eaten * CONSUME_SCALE + 0.5));
 
@@ -160,7 +159,7 @@ fn birth(@builtin(global_invocation_id) gid: vec3u) {
     state[parent].w = energy;
     genes[parent].z = rng;
     state[slot] = vec4f(ps.xy, wrapf(ps.z + PI, TAU), energy);
-    genes[slot] = vec4u(child, pg.y, rng ^ 0x9E3779B9u, 1u);
+    genes[slot] = vec4u(child, pg.y, rng ^ 0x9E3779B9u, 1u); // = CHILD_RNG_MIX
     atomicAdd(&counters.alive, 1u);
     atomicMax(&counters.high_water, slot + 1u);
     return;
@@ -169,7 +168,8 @@ fn birth(@builtin(global_invocation_id) gid: vec3u) {
   if (k >= world.bact_seed_count) { return; }
   let slot = pop_free();
   if (slot == CAPACITY) { return; }
-  var rng = (k + 1u) * 2654435761u ^ world.bact_seed_salt * 2246822519u;
+  // `slot` change à chaque tick : deux ticks d'une même frame (même sel) ne sèment pas les mêmes bactéries.
+  var rng = ((k + 1u) * 2654435761u) ^ (world.bact_seed_salt * 2246822519u) ^ (slot * 374761393u);
   let radius = world.brush_radius * sqrt(rand01(&rng));
   let t = TAU * rand01(&rng);
   let pos = vec2f(wrapf(world.brush_x + radius * cos(t), s), wrapf(world.brush_y + radius * sin(t), s));

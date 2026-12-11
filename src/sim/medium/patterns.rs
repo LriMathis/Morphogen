@@ -27,16 +27,16 @@ pub const TOXIN_HALF: i32 = 8;
 /// Mode d'initialisation GPU du motif de chimie.
 pub const CHEM_INIT_MODE: u32 = super::gpu::InitMode::Chemistry as u32;
 
-/// Motif de chimie (mode 2 de `init_main`) : carré central, nutriment `1 + x / 256`, carré de toxine.
+/// Motif de chimie (mode 2 de `init_main`) : carré central, excédent de nutriment `x / 256`, carré de toxine.
 /// Renvoie (a, b, r, g).
 pub fn self_test_chem_pattern(size: usize) -> [Vec<f32>; 4] {
     let (a, b) = self_test_pattern(size);
     let half = (size / 2) as i32;
-    let mut r = vec![1.0; size * size];
+    let mut r = vec![0.0; size * size];
     let mut g = vec![0.0; size * size];
     for y in 0..size {
         for x in 0..size {
-            r[y * size + x] = 1.0 + x as f32 / 256.0;
+            r[y * size + x] = x as f32 / 256.0;
             let (tx, ty) = (
                 (x as i32 - half - TOXIN_OFFSET).abs(),
                 (y as i32 - half).abs(),

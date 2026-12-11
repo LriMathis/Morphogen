@@ -3,6 +3,7 @@
 use crate::experiment::limits;
 use crate::render::post::optics;
 use crate::sim::medium::presets::PRESETS;
+use crate::sim::microbes::bacteria::CAPACITY as BACTERIA_CAPACITY;
 use crate::sim::microbes::physarum::{AgentParams, JONES};
 use crate::sim::world::BrushMode;
 use crate::ui::help::{self, Help};
@@ -232,7 +233,8 @@ pub fn show(
                 .on_hover_text(help::PRESET.text);
             actions.params_changed |= slider(ui, &mut s.f, limits::F, &help::F, Some(4));
             actions.params_changed |= slider(ui, &mut s.k, limits::K, &help::K, Some(4));
-            slider(ui, &mut s.substeps, limits::SUBSTEPS, &help::SUBSTEPS, None);
+            actions.params_changed |=
+                slider(ui, &mut s.substeps, limits::SUBSTEPS, &help::SUBSTEPS, None);
             ui.label(format!("{} :", help::BRUSH_MODE.label))
                 .on_hover_text(help::BRUSH_MODE.text);
             ui.horizontal_wrapped(|ui| {
@@ -431,6 +433,9 @@ pub fn show(
                 Some(3),
             );
             ui.label(format!("population : {}", stats.bacteria_alive));
+            if stats.bacteria_alive >= BACTERIA_CAPACITY {
+                ui.label("capacité atteinte : plus aucune naissance ni ensemencement");
+            }
             actions.bacteria_reset = ui
                 .button(help::BACTERIA_RESET.label)
                 .on_hover_text(help::BACTERIA_RESET.text)
