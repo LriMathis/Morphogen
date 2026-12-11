@@ -25,12 +25,13 @@ pub const EFFICIENCY: u32 = 7;
 /// Génome des bactéries ensemencées : valeurs moyennes (8) partout, sauf la teinte, tirée au hasard.
 pub const DEFAULT_GENOME: u32 = 0x8888_8888;
 
-pub fn gene(_genome: u32, _index: u32) -> u32 {
-    0
+pub fn gene(genome: u32, index: u32) -> u32 {
+    (genome >> (4 * index)) & 0xF
 }
 
-pub fn with_gene(genome: u32, _index: u32, _value: u32) -> u32 {
-    genome
+pub fn with_gene(genome: u32, index: u32, value: u32) -> u32 {
+    let shift = 4 * index;
+    (genome & !(0xF << shift)) | ((value & 0xF) << shift)
 }
 
 /// Position du gène dans [0, 1].
@@ -71,13 +72,27 @@ pub fn traits(genome: u32) -> Traits {
 
 /// Mutation à la division : pour chaque gène, deux tirages ; avec la probabilité `rate`, le gène
 /// gagne ou perd une unité (borné à 0..15).
-pub fn mutate(genome: u32, _rate: f32, _state: &mut u32) -> u32 {
-    genome
+pub fn mutate(genome: u32, rate: f32, state: &mut u32) -> u32 {
+    let mut out = genome;
+    for i in 0..8 {
+        let roll = rand01(state);
+        let direction = rand01(state);
+        if roll < rate {
+            let g = gene(out, i);
+            let next = if direction < 0.5 {
+                g.saturating_sub(1)
+            } else {
+                (g + 1).min(15)
+            };
+            out = with_gene(out, i, next);
+        }
+    }
+    out
 }
 
 /// Probabilité de culbute : réduite quand le nutriment perçu augmente (`gain` = R − mémoire).
-pub fn tumble_probability(_t: &Traits, _gain: f32) -> f32 {
-    2.0
+pub fn tumble_probability(t: &Traits, gain: f32) -> f32 {
+    (t.tumble * (1.0 - t.affinity * (gain * CHEMO_GAIN).clamp(0.0, 1.0))).clamp(0.0, 1.0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -108,13 +123,46 @@ pub struct BacteriaParams {
 /// dans la cellule de départ ; la nourriture prise (renvoyée) y est consommée.
 pub fn step_bacterium(
     b: &Bacterium,
-    _nutrient: f32,
-    _toxin: f32,
-    _p: &BacteriaParams,
-    _size: u32,
-    _rng: &mut u32,
+    nutrient: f32,
+    toxin: f32,
+    p: &BacteriaParams,
+    size: u32,
+    rng: &mut u32,
 ) -> (Bacterium, Fate, f32) {
-    (*b, Fate::Live, 0.0)
+    let t = traits(b.genome);
+    let r = nutrient.max(0.0);
+    let p_tumble = tumble_probability(&t, r - b.memory);
+    // Trois tirages à chaque pas, toujours dans cet ordre (comme bacteria.wgsl).
+    let roll_tumble = rand01(rng);
+    let roll_angle = rand01(rng);
+    let roll_toxin = rand01(rng);
+    let angle = if roll_tumble < p_tumble {
+        std::f32::consts::TAU * roll_angle
+    } else {
+        b.angle
+    };
+    let s = size as f32;
+    let pos = [
+        wrap(b.pos[0] + t.speed * angle.cos(), s),
+        wrap(b.pos[1] + t.speed * angle.sin(), s),
+    ];
+    let eaten = t.efficiency * r;
+    let energy = b.energy + eaten - p.move_cost * t.speed;
+    let fate = if roll_toxin < toxin * (1.0 - t.resistance) || energy <= 0.0 {
+        Fate::Die
+    } else if energy > t.division {
+        Fate::Divide
+    } else {
+        Fate::Live
+    };
+    let next = Bacterium {
+        pos,
+        angle,
+        energy,
+        genome: b.genome,
+        memory: r,
+    };
+    (next, fate, eaten)
 }
 
 /// Simulation CPU de la liste libre du GPU : les morts empilent dans la passe de mise à jour, les
@@ -127,24 +175,38 @@ pub struct Pool {
 }
 
 impl Pool {
-    pub fn new(_capacity: u32) -> Self {
+    /// Pile initiale décroissante : les premiers emplacements dépilés sont les plus bas, ce qui garde
+    /// le plus haut emplacement utilisé (borne du dispatch) proche de la population.
+    pub fn new(capacity: u32) -> Self {
         Self {
-            alive: Vec::new(),
-            free: Vec::new(),
+            alive: vec![false; capacity as usize],
+            free: (0..capacity).rev().collect(),
             high_water: 0,
         }
     }
 
     /// Passe de mise à jour : libère les emplacements des morts.
-    pub fn die(&mut self, _slots: &[u32]) {}
+    pub fn die(&mut self, slots: &[u32]) {
+        for &slot in slots {
+            self.alive[slot as usize] = false;
+            self.free.push(slot);
+        }
+    }
 
     /// Passe des naissances : un emplacement par demande, `None` si la liste libre est vide.
     pub fn birth(&mut self, requests: usize) -> Vec<Option<u32>> {
-        vec![None; requests]
+        (0..requests)
+            .map(|_| {
+                let slot = self.free.pop()?;
+                self.alive[slot as usize] = true;
+                self.high_water = self.high_water.max(slot + 1);
+                Some(slot)
+            })
+            .collect()
     }
 
     pub fn alive_count(&self) -> usize {
-        0
+        self.alive.iter().filter(|a| **a).count()
     }
 }
 
