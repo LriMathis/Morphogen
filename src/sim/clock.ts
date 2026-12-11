@@ -10,9 +10,13 @@ export class FixedClock {
   constructor(
     private readonly stepMs: number,
     private readonly maxSteps: number,
-  ) {}
+  ) {
+    if (!(stepMs > 0)) throw new Error("FixedClock : stepMs doit être strictement positif");
+  }
 
   advance(elapsedMs: number): number {
+    // Temps négatif (premier frame) ou NaN : compté comme nul pour ne jamais corrompre l'accumulateur.
+    if (!(elapsedMs > 0)) elapsedMs = 0;
     if (this.paused) {
       this.accumulator = 0;
       if (this.stepRequested) {

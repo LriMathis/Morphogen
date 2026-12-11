@@ -33,7 +33,7 @@ fn palette(t: f32) -> vec3f {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4f {
   let suv = (in.uv - 0.5) * view.aspect + 0.5;
-  let s = textureSampleLevel(state, samp, suv, 0.0).xy;
+  let s = textureSampleLevel(state, samp, suv, 0.0).zw; // morphogènes A, B
   let inside = all(suv >= vec2f(0.0)) && all(suv <= vec2f(1.0));
   let color = palette(clamp(s.y * 3.0, 0.0, 1.0));
   return vec4f(select(vec3f(0.01, 0.012, 0.016), color, inside), 1.0);

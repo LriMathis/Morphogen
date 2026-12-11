@@ -13,11 +13,10 @@ export async function initGpu(canvas: HTMLCanvasElement): Promise<Gpu> {
   }
   const timestamps = adapter.features.has("timestamp-query");
   const device = await adapter.requestDevice({ requiredFeatures: timestamps ? ["timestamp-query"] : [] });
-  if (import.meta.env.DEV) {
-    device.addEventListener("uncapturederror", (event) => {
-      console.error("Erreur WebGPU :", (event as GPUUncapturedErrorEvent).error.message);
-    });
-  }
+  // Jamais d'échec silencieux : les erreurs de validation restent journalisées en production.
+  device.addEventListener("uncapturederror", (event) => {
+    console.error("Erreur WebGPU :", (event as GPUUncapturedErrorEvent).error.message);
+  });
   const context = canvas.getContext("webgpu");
   if (!context) throw new Error("Impossible d'obtenir un contexte WebGPU sur le canvas.");
   const format = navigator.gpu.getPreferredCanvasFormat();

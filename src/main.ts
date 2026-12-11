@@ -10,6 +10,8 @@ import { createGui, type Settings, type Stats } from "./ui/gui";
 
 const SIM_SIZE = 1024;
 const STATS_EVERY = 15;
+const MAX_RESTARTS = 3;
+let restarts = 0;
 
 const canvas = document.querySelector<HTMLCanvasElement>("#view")!;
 const messageEl = document.querySelector<HTMLDivElement>("#message")!;
@@ -48,7 +50,10 @@ async function start(): Promise<void> {
     medium.setParams(gp);
   };
   const gui = createGui(settings, stats, {
-    onParams: applyParams,
+    onParams: () => {
+      applyParams();
+      brush.changed = true; // le rayon du pinceau est transmis au prochain frame
+    },
     onReset: () => medium.reset(InitMode.RandomSeeds, seed++),
     onStep: () => {
       settings.paused = true;
@@ -70,12 +75,14 @@ async function start(): Promise<void> {
 
   const onKey = (e: KeyboardEvent): void => {
     if (e.code === "Space") {
+      e.preventDefault();
       settings.paused = !settings.paused;
       gui.controllersRecursive().forEach((c) => c.updateDisplay());
     }
   };
   window.addEventListener("keydown", onKey);
 
+  const commands: GPUCommandBuffer[] = [];
   let last = performance.now();
   let frameAccum = 0;
   let frames = 0;
@@ -97,7 +104,8 @@ async function start(): Promise<void> {
     medium.encode(encoder, ticks * settings.substeps, profiler.computeWrites);
     display.encode(encoder, profiler.renderWrites);
     profiler.resolve(encoder);
-    device.queue.submit([encoder.finish()]);
+    commands[0] = encoder.finish();
+    device.queue.submit(commands);
     profiler.afterSubmit();
 
     frameAccum += elapsed;
@@ -140,6 +148,10 @@ async function start(): Promise<void> {
     dispose();
     if (info.reason === "destroyed") return;
     console.warn("Device WebGPU perdu :", info.message);
+    if (++restarts > MAX_RESTARTS) {
+      showMessage(`Le GPU a été perdu ${restarts} fois (${info.message}).\nRecharger la page.`);
+      return;
+    }
     start().catch((err: unknown) => showMessage(String(err)));
   });
 

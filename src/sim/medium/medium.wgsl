@@ -1,5 +1,5 @@
 // Milieu de Gray-Scott : reproduit exactement src/sim/medium/gray-scott.ts (référence CPU).
-// État : r = A, g = B. Grille torique, laplacien 3x3 (centre -1, côtés 0.2, diagonales 0.05).
+// Canaux (CLAUDE.md) : r = nutriment, g = oxygène (constants à l'étape 1), b = morphogène A, a = morphogène B. Grille torique, laplacien 3x3 (centre -1, côtés 0.2, diagonales 0.05).
 
 struct Params {
   f: f32, k: f32, da: f32, db: f32,
@@ -12,7 +12,7 @@ struct Params {
 @group(0) @binding(2) var dst: texture_storage_2d<rgba16float, write>;
 
 fn load(c: vec2i, size: vec2i) -> vec2f {
-  return textureLoad(src, (c + size) % size, 0).xy;
+  return textureLoad(src, (c + size) % size, 0).zw;
 }
 
 @compute @workgroup_size(8, 8)
@@ -38,7 +38,7 @@ fn step_main(@builtin(global_invocation_id) gid: vec3u) {
     na = 0.5;
     nb = 0.25;
   }
-  textureStore(dst, c, vec4f(na, nb, 0.0, 1.0));
+  textureStore(dst, c, vec4f(1.0, 1.0, na, nb));
 }
 
 fn hash(q: vec2u) -> f32 {
@@ -49,7 +49,9 @@ fn hash(q: vec2u) -> f32 {
   return f32(h & 0xffffffu) / 16777216.0;
 }
 
-// init_mode 0 : carré central de demi-côté 8 (motif du self-test, identique au CPU).
+const SEED_HALF = 6; // = SEED_HALF de patterns.ts
+
+// init_mode 0 : carré central de demi-côté SEED_HALF (motif du self-test, identique au CPU).
 // init_mode 1 : graines carrées réparties au hasard sur une grille de blocs de 64 px.
 @compute @workgroup_size(8, 8)
 fn init_main(@builtin(global_invocation_id) gid: vec3u) {
@@ -60,11 +62,11 @@ fn init_main(@builtin(global_invocation_id) gid: vec3u) {
   var seeded = false;
   if (p.init_mode < 0.5) {
     let d = abs(c - size / 2);
-    seeded = d.x < 8 && d.y < 8;
+    seeded = d.x < SEED_HALF && d.y < SEED_HALF;
   } else {
     let block = c / 64;
     let local = abs(c % 64 - vec2i(32));
     seeded = hash(vec2u(block)) < 0.2 && local.x < 6 && local.y < 6;
   }
-  textureStore(dst, c, select(vec4f(1.0, 0.0, 0.0, 1.0), vec4f(0.5, 0.25, 0.0, 1.0), seeded));
+  textureStore(dst, c, select(vec4f(1.0, 1.0, 1.0, 0.0), vec4f(1.0, 1.0, 0.5, 0.25), seeded));
 }

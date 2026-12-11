@@ -41,7 +41,7 @@ export function createGui(settings: Settings, stats: Stats, handlers: GuiHandler
   gui.add(settings, "substeps", 1, 32, 1).name("sous-pas / frame");
   gui.add(settings, "brushRadius", 2, 64, 1).name("rayon du pinceau").onChange(handlers.onParams);
   gui.add(settings, "paused").name("pause (espace)");
-  gui.add({ step: handlers.onStep }, "step").name("pas-à-pas");
+  gui.add({ step: handlers.onStep }, "step").name("pas-à-pas (1 frame de sous-pas)");
   gui.add({ reset: handlers.onReset }, "reset").name("réinitialiser");
   const perf = gui.addFolder("Mesures");
   perf.add(stats, "frameMs").name("ms / frame").listen().disable();

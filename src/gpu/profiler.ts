@@ -44,9 +44,10 @@ export class GpuProfiler {
   }
 
   private readonly onMapped = (): void => {
-    const t = new BigInt64Array(this.readBuffer!.getMappedRange());
-    this.computeMs = Number(t[1]! - t[0]!) / 1e6;
-    this.renderMs = Number(t[3]! - t[2]!) / 1e6;
+    const t = new BigUint64Array(this.readBuffer!.getMappedRange());
+    // Certains pilotes ne garantissent pas la monotonie : une durée négative est ignorée.
+    this.computeMs = t[1]! >= t[0]! ? Number(t[1]! - t[0]!) / 1e6 : Number.NaN;
+    this.renderMs = t[3]! >= t[2]! ? Number(t[3]! - t[2]!) / 1e6 : Number.NaN;
     this.readBuffer!.unmap();
     this.busy = false;
   };

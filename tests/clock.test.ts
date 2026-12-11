@@ -28,3 +28,17 @@ describe("horloge à pas fixe", () => {
     expect(clock.advance(100)).toBe(0);
   });
 });
+
+describe("horloge : temps écoulé invalide", () => {
+  test("un temps négatif compte pour 0", () => {
+    const clock = new FixedClock(1000 / 60, 4);
+    expect(clock.advance(-3)).toBe(0);
+    expect(clock.advance(16.7)).toBe(1);
+  });
+
+  test("NaN ne bloque pas l'horloge", () => {
+    const clock = new FixedClock(1000 / 60, 4);
+    expect(clock.advance(Number.NaN)).toBe(0);
+    expect(clock.advance(16.7)).toBe(1);
+  });
+});

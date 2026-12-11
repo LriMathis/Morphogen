@@ -1,11 +1,11 @@
-import { stepGrayScott, type GrayScottParams } from "../sim/medium/gray-scott";
+import { stepGrayScott } from "../sim/medium/gray-scott";
 import { InitMode, Medium } from "../sim/medium/medium";
-import { DIFFUSION, PRESETS } from "../sim/medium/presets";
+import { MIN_ALIVE_B, SELF_TEST_SIZE, SELF_TEST_STEPS, selfTestParams, selfTestPattern } from "../sim/medium/patterns";
 
-const SIZE = 128;
-const STEPS = 200;
-/** Tolérance sur l'écart absolu : l'état GPU est en demi-précision (rgba16float). */
-export const TOLERANCE = 0.05;
+const SIZE = SELF_TEST_SIZE;
+const STEPS = SELF_TEST_STEPS;
+/** Bruit f16 mesuré en émulation : environ 1e-3. Un écart plus grand signale une divergence de formule. */
+export const TOLERANCE = 5e-3;
 
 function halfToFloat(h: number): number {
   const sign = h & 0x8000 ? -1 : 1;
@@ -16,25 +16,9 @@ function halfToFloat(h: number): number {
   return sign * 2 ** (exp - 15) * (1 + frac / 1024);
 }
 
-/** Même motif initial que init_main (init_mode 0) dans medium.wgsl. */
-function centerSquare(): { a: Float32Array; b: Float32Array } {
-  const a = new Float32Array(SIZE * SIZE).fill(1);
-  const b = new Float32Array(SIZE * SIZE);
-  const half = SIZE / 2;
-  for (let y = 0; y < SIZE; y++) {
-    for (let x = 0; x < SIZE; x++) {
-      if (Math.abs(x - half) < 8 && Math.abs(y - half) < 8) {
-        a[y * SIZE + x] = 0.5;
-        b[y * SIZE + x] = 0.25;
-      }
-    }
-  }
-  return { a, b };
-}
-
 /** Compare STEPS pas GPU et CPU sur SIZE² cellules. Une seule relecture GPU, hors de toute boucle de rendu. */
 export async function runSelfTest(device: GPUDevice): Promise<string> {
-  const params: GrayScottParams = { ...PRESETS.mitosis, ...DIFFUSION, dt: 1 };
+  const params = selfTestParams();
   const medium = await Medium.create(device, SIZE);
   medium.setParams(params);
   medium.reset(InitMode.CenterSquare, 0);
@@ -46,7 +30,7 @@ export async function runSelfTest(device: GPUDevice): Promise<string> {
   encoder.copyTextureToBuffer({ texture: medium.currentTexture }, { buffer: readback, bytesPerRow }, [SIZE, SIZE]);
   device.queue.submit([encoder.finish()]);
 
-  const init = centerSquare();
+  const init = selfTestPattern(SIZE);
   let a: Float32Array = init.a;
   let b: Float32Array = init.b;
   let na: Float32Array = new Float32Array(SIZE * SIZE);
@@ -66,8 +50,8 @@ export async function runSelfTest(device: GPUDevice): Promise<string> {
   let maxError = 0;
   let maxB = 0;
   for (let i = 0; i < SIZE * SIZE; i++) {
-    const ga = halfToFloat(halves[i * 4]!);
-    const gb = halfToFloat(halves[i * 4 + 1]!);
+    const ga = halfToFloat(halves[i * 4 + 2]!);
+    const gb = halfToFloat(halves[i * 4 + 3]!);
     maxError = Math.max(maxError, Math.abs(ga - a[i]!), Math.abs(gb - b[i]!));
     maxB = Math.max(maxB, b[i]!);
   }
@@ -75,7 +59,8 @@ export async function runSelfTest(device: GPUDevice): Promise<string> {
   readback.destroy();
   medium.destroy();
 
-  const verdict = maxError < TOLERANCE ? "RÉUSSI" : "ÉCHEC";
+  const alive = maxB > MIN_ALIVE_B;
+  const verdict = maxError < TOLERANCE && alive ? "RÉUSSI" : "ÉCHEC";
   return `Self-test GPU/CPU : ${verdict}\n${STEPS} pas sur ${SIZE}x${SIZE}, preset mitose\n` +
-    `écart absolu max : ${maxError.toExponential(3)} (tolérance ${TOLERANCE})\nB max côté CPU : ${maxB.toFixed(4)}`;
+    `écart absolu max : ${maxError.toExponential(3)} (tolérance ${TOLERANCE})\nB max côté CPU : ${maxB.toFixed(4)} (${alive ? "motif vivant" : "motif mort : comparaison sans valeur"})`;
 }

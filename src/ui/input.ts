@@ -22,6 +22,7 @@ export class BrushInput {
     if (e.button !== 0) return;
     this.active = true;
     this.onMove(e);
+    this.changed = true;
   };
 
   private readonly onMove = (e: PointerEvent): void => {
@@ -30,7 +31,7 @@ export class BrushInput {
     const v = (e.clientY - rect.top) / rect.height;
     this.x = ((u - 0.5) * this.aspect[0]! + 0.5) * this.simSize;
     this.y = ((v - 0.5) * this.aspect[1]! + 0.5) * this.simSize;
-    this.changed = true;
+    if (this.active) this.changed = true;
   };
 
   private readonly onUp = (): void => {
