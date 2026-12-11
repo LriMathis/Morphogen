@@ -10,20 +10,39 @@ pub struct Params {
     pub dt: f32,
 }
 
-pub fn laplacian(_field: &[f32], _w: usize, _h: usize, _x: usize, _y: usize) -> f32 {
-    f32::NAN
+pub const LAPLACIAN_SIDE: f32 = 0.2;
+pub const LAPLACIAN_DIAGONAL: f32 = 0.05;
+
+pub fn laplacian(field: &[f32], w: usize, h: usize, x: usize, y: usize) -> f32 {
+    let xl = (x + w - 1) % w;
+    let xr = (x + 1) % w;
+    let row = y * w;
+    let up = ((y + h - 1) % h) * w;
+    let down = ((y + 1) % h) * w;
+    let sides = field[row + xl] + field[row + xr] + field[up + x] + field[down + x];
+    let diagonals = field[up + xl] + field[up + xr] + field[down + xl] + field[down + xr];
+    -field[row + x] + LAPLACIAN_SIDE * sides + LAPLACIAN_DIAGONAL * diagonals
 }
 
 /// Un pas explicite : lit `a`, `b`, écrit `out_a`, `out_b`, sans allocation.
 pub fn step(
-    _a: &[f32],
-    _b: &[f32],
-    _out_a: &mut [f32],
-    _out_b: &mut [f32],
-    _w: usize,
-    _h: usize,
-    _p: &Params,
+    a: &[f32],
+    b: &[f32],
+    out_a: &mut [f32],
+    out_b: &mut [f32],
+    w: usize,
+    h: usize,
+    p: &Params,
 ) {
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let (av, bv) = (a[i], b[i]);
+            let reaction = av * bv * bv;
+            out_a[i] = av + p.dt * (p.da * laplacian(a, w, h, x, y) - reaction + p.f * (1.0 - av));
+            out_b[i] = bv + p.dt * (p.db * laplacian(b, w, h, x, y) + reaction - (p.k + p.f) * bv);
+        }
+    }
 }
 
 #[cfg(test)]

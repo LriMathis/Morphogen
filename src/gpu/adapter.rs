@@ -4,8 +4,25 @@ use wgpu::DeviceType;
 
 /// Renvoie l'indice de l'adaptateur à utiliser, ou un message clair si aucun GPU n'est utilisable.
 /// Les rendus logiciels (`Cpu`) sont refusés : pas de repli sans GPU (non-objectif du CLAUDE.md).
-pub fn pick_adapter(_types: &[DeviceType]) -> Result<usize, String> {
-    Ok(usize::MAX)
+pub fn pick_adapter(types: &[DeviceType]) -> Result<usize, String> {
+    let rank = |t: &DeviceType| match t {
+        DeviceType::DiscreteGpu => Some(0),
+        DeviceType::IntegratedGpu => Some(1),
+        DeviceType::VirtualGpu => Some(2),
+        DeviceType::Other => Some(3),
+        DeviceType::Cpu => None,
+    };
+    types
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| rank(t).map(|r| (r, i)))
+        .min()
+        .map(|(_, i)| i)
+        .ok_or_else(|| {
+            "Aucun GPU utilisable : installer un pilote Vulkan (sous Linux : nvidia_icd.json ou Mesa), \
+             puis vérifier avec vulkaninfo --summary."
+                .to_string()
+        })
 }
 
 #[cfg(test)]

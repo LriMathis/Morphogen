@@ -1,6 +1,7 @@
 //! Motif et paramètres du self-test GPU/CPU (`--selftest`).
 
 use super::gray_scott::Params;
+use super::presets::{DA, DB, MITOSIS};
 
 /// Multiple de 64 : une ligne de texture Rgba16Float (SIZE * 8 octets) doit être alignée sur 256 octets.
 pub const SELF_TEST_SIZE: usize = 128;
@@ -8,21 +9,32 @@ pub const SELF_TEST_STEPS: usize = 200;
 /// Si B max retombe sous ce seuil, le motif est mort et la comparaison ne prouve rien.
 pub const MIN_ALIVE_B: f32 = 0.1;
 /// Demi-côté (exclu) du carré initial : 11x11 cellules. Doit rester égal à SEED_HALF dans medium.wgsl.
-pub const SEED_HALF: i32 = 0;
+pub const SEED_HALF: i32 = 6;
 
 pub fn self_test_params() -> Params {
     Params {
-        f: 0.0,
-        k: 0.0,
-        da: 0.0,
-        db: 0.0,
-        dt: 0.0,
+        f: MITOSIS.f,
+        k: MITOSIS.k,
+        da: DA,
+        db: DB,
+        dt: 1.0,
     }
 }
 
 /// Carré central A=0.5, B=0.25 sur fond A=1, B=0 : même motif que `init_main` (mode 0) dans medium.wgsl.
 pub fn self_test_pattern(size: usize) -> (Vec<f32>, Vec<f32>) {
-    (vec![1.0; size * size], vec![0.0; size * size])
+    let mut a = vec![1.0; size * size];
+    let mut b = vec![0.0; size * size];
+    let half = (size / 2) as i32;
+    for y in 0..size {
+        for x in 0..size {
+            if (x as i32 - half).abs() < SEED_HALF && (y as i32 - half).abs() < SEED_HALF {
+                a[y * size + x] = 0.5;
+                b[y * size + x] = 0.25;
+            }
+        }
+    }
+    (a, b)
 }
 
 #[cfg(test)]

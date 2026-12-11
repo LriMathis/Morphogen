@@ -3,18 +3,48 @@
 
 pub struct FixedClock {
     pub paused: bool,
+    step_ms: f64,
+    max_steps: u32,
+    accumulator: f64,
+    step_requested: bool,
 }
 
 impl FixedClock {
-    pub fn new(_step_ms: f64, _max_steps: u32) -> Self {
-        Self { paused: false }
+    pub fn new(step_ms: f64, max_steps: u32) -> Self {
+        assert!(
+            step_ms > 0.0,
+            "FixedClock : step_ms doit être strictement positif"
+        );
+        Self {
+            paused: false,
+            step_ms,
+            max_steps,
+            accumulator: 0.0,
+            step_requested: false,
+        }
     }
 
-    pub fn advance(&mut self, _elapsed_ms: f64) -> u32 {
-        99
+    pub fn advance(&mut self, elapsed_ms: f64) -> u32 {
+        if self.paused {
+            self.accumulator = 0.0;
+            return u32::from(std::mem::take(&mut self.step_requested));
+        }
+        // Temps négatif ou NaN : compté comme nul pour ne jamais corrompre l'accumulateur.
+        if elapsed_ms > 0.0 {
+            self.accumulator += elapsed_ms;
+        }
+        let steps = (self.accumulator / self.step_ms).floor();
+        if steps > f64::from(self.max_steps) {
+            self.accumulator = 0.0;
+            return self.max_steps;
+        }
+        self.accumulator -= steps * self.step_ms;
+        steps as u32
     }
 
-    pub fn request_step(&mut self) {}
+    pub fn request_step(&mut self) {
+        self.step_requested = true;
+    }
 }
 
 #[cfg(test)]

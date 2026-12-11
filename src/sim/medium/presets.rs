@@ -9,23 +9,23 @@ pub struct Preset {
 
 pub const MITOSIS: Preset = Preset {
     name: "mitose",
-    f: 0.0,
-    k: 0.0,
+    f: 0.0367,
+    k: 0.0649,
 };
 pub const CORAL: Preset = Preset {
     name: "corail",
-    f: 0.0,
-    k: 0.0,
+    f: 0.0545,
+    k: 0.062,
 };
 pub const SOLITONS: Preset = Preset {
     name: "solitons",
-    f: 0.0,
-    k: 0.0,
+    f: 0.03,
+    k: 0.062,
 };
 pub const PRESETS: [Preset; 3] = [MITOSIS, CORAL, SOLITONS];
 
-pub const DA: f32 = 0.0;
-pub const DB: f32 = 0.0;
+pub const DA: f32 = 1.0;
+pub const DB: f32 = 0.5;
 
 #[cfg(test)]
 mod tests {
