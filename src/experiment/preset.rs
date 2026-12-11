@@ -123,6 +123,57 @@ pub fn from_text(text: &str) -> Result<(Settings, Vec<String>), String> {
     Ok((s, warnings))
 }
 
+/// Nom de fichier accepté : lettres et chiffres ASCII, `-` et `_`, 1 à 64 caractères (ni chemin ni point).
+pub fn valid_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Dossier des presets, relatif au dossier de lancement.
+pub const DIR: &str = "presets";
+
+pub fn path_of(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(DIR).join(format!("{name}.{EXTENSION}"))
+}
+
+/// Noms des presets du dossier, triés. Lu au clic seulement, jamais par frame.
+pub fn list() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(DIR)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            (path.extension()? == EXTENSION)
+                .then(|| path.file_stem()?.to_str().map(str::to_owned))?
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+pub fn save(name: &str, s: &Settings) -> Result<std::path::PathBuf, String> {
+    if !valid_name(name) {
+        return Err(format!(
+            "nom invalide : « {name} » (lettres, chiffres, - et _)"
+        ));
+    }
+    std::fs::create_dir_all(DIR).map_err(|e| format!("création de {DIR} : {e}"))?;
+    let path = path_of(name);
+    std::fs::write(&path, to_text(s))
+        .map_err(|e| format!("écriture de {} : {e}", path.display()))?;
+    Ok(path)
+}
+
+pub fn load(name: &str) -> Result<(Settings, Vec<String>), String> {
+    let path = path_of(name);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| format!("lecture de {} : {e}", path.display()))?;
+    from_text(&text).map_err(|e| format!("{} : {e}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,6 +246,46 @@ mod tests {
         assert!(err.contains("ligne 3"), "{err}");
         let err = from_text("format = morphogen-1\nseed\n").unwrap_err();
         assert!(err.contains("ligne 2"), "{err}");
+    }
+
+    #[test]
+    fn les_presets_de_reference_se_chargent() {
+        // cargo test tourne à la racine du dépôt : presets/ y est lu tel qu'il est commité.
+        let names = list();
+        for expected in ["corail", "mitose", "physarum-libre", "solitons"] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "{expected} absent de {names:?}"
+            );
+        }
+        for (i, name) in ["mitose", "corail", "solitons"].iter().enumerate() {
+            let (s, warnings) = load(name).unwrap();
+            assert!(warnings.is_empty(), "{name} : {warnings:?}");
+            assert_eq!(
+                (s.preset, s.f, s.k),
+                (i, PRESETS[i].f, PRESETS[i].k),
+                "{name}"
+            );
+        }
+        assert_eq!(load("physarum-libre").unwrap().0.coupling, 0.0);
+    }
+
+    #[test]
+    fn noms_de_preset_acceptes_et_refuses() {
+        for ok in ["mitose", "essai-2", "Physarum_toxine"] {
+            assert!(valid_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "../etc",
+            "a/b",
+            "nom.morpho",
+            "avec espace",
+            "é",
+            &"x".repeat(65),
+        ] {
+            assert!(!valid_name(bad), "{bad}");
+        }
     }
 
     #[test]

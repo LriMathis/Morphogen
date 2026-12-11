@@ -129,6 +129,23 @@ pub struct Actions {
     /// Réglages Physarum ou affichage modifiés : l'uniform est à réécrire.
     pub world_changed: bool,
     pub agents_reset: bool,
+    /// Graine suivante puis réinitialisation complète.
+    pub new_seed: bool,
+    pub save: bool,
+    /// Nom du preset à charger.
+    pub load: Option<String>,
+    pub refresh_presets: bool,
+    pub capture: bool,
+}
+
+/// État de la fenêtre Expérience (interface seulement, pas enregistré dans les presets).
+pub struct ExperimentUi {
+    pub name: String,
+    pub presets: Vec<String>,
+    pub selected: usize,
+    /// Dernier message : fichier écrit, preset chargé, erreur.
+    pub status: String,
+    pub capture_available: bool,
 }
 
 fn ms(value: f32) -> String {
@@ -154,7 +171,12 @@ fn slider<T: egui::emath::Numeric>(
     ui.add(widget).on_hover_text(h.text).changed()
 }
 
-pub fn show(ctx: &egui::Context, s: &mut Settings, stats: &Stats) -> Actions {
+pub fn show(
+    ctx: &egui::Context,
+    s: &mut Settings,
+    stats: &Stats,
+    exp: &mut ExperimentUi,
+) -> Actions {
     let mut actions = Actions::default();
     egui::Window::new("Morphogen : milieu")
         .default_pos([12.0, 12.0])
@@ -177,6 +199,22 @@ pub fn show(ctx: &egui::Context, s: &mut Settings, stats: &Stats) -> Actions {
             actions.params_changed |= slider(ui, &mut s.f, 0.01..=0.1, &help::F, Some(4));
             actions.params_changed |= slider(ui, &mut s.k, 0.03..=0.08, &help::K, Some(4));
             slider(ui, &mut s.substeps, 1..=32, &help::SUBSTEPS, None);
+            ui.label(format!("{} :", help::BRUSH_MODE.label))
+                .on_hover_text(help::BRUSH_MODE.text);
+            ui.horizontal_wrapped(|ui| {
+                for (mode, name) in [
+                    (BrushMode::Morphogen, "morphogène B"),
+                    (BrushMode::Agents, "ensemencer"),
+                    (BrushMode::Nutrient, "nutriment"),
+                    (BrushMode::Toxin, "toxine"),
+                    (BrushMode::Eraser, "gomme"),
+                ] {
+                    actions.params_changed |= ui
+                        .radio_value(&mut s.brush_mode, mode, name)
+                        .on_hover_text(help::BRUSH_MODE.text)
+                        .changed();
+                }
+            });
             actions.params_changed |= slider(
                 ui,
                 &mut s.brush_radius,
@@ -232,18 +270,6 @@ pub fn show(ctx: &egui::Context, s: &mut Settings, stats: &Stats) -> Actions {
                 .checkbox(&mut s.agents_on, help::AGENTS_ON.label)
                 .on_hover_text(help::AGENTS_ON.text)
                 .changed();
-            ui.horizontal(|ui| {
-                ui.label(format!("{} :", help::BRUSH_MODE.label))
-                    .on_hover_text(help::BRUSH_MODE.text);
-                changed |= ui
-                    .radio_value(&mut s.brush_mode, BrushMode::Morphogen, "morphogène B")
-                    .on_hover_text(help::BRUSH_MODE.text)
-                    .changed();
-                changed |= ui
-                    .radio_value(&mut s.brush_mode, BrushMode::Agents, "ensemencer")
-                    .on_hover_text(help::BRUSH_MODE.text)
-                    .changed();
-            });
             changed |= slider(
                 ui,
                 &mut s.sensor_angle_deg,
@@ -333,6 +359,65 @@ pub fn show(ctx: &egui::Context, s: &mut Settings, stats: &Stats) -> Actions {
                 .on_hover_text(help::RAW.text)
                 .changed();
             actions.world_changed |= changed;
+        });
+    egui::Window::new("Expérience")
+        .default_pos([340.0, 12.0])
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!("{} : {}", help::SEED.label, s.seed))
+                    .on_hover_text(help::SEED.text);
+                actions.new_seed = ui
+                    .button(help::NEW_SEED.label)
+                    .on_hover_text(help::NEW_SEED.text)
+                    .clicked();
+            });
+            ui.horizontal(|ui| {
+                ui.label(help::PRESET_NAME.label)
+                    .on_hover_text(help::PRESET_NAME.text);
+                ui.add(egui::TextEdit::singleline(&mut exp.name).desired_width(140.0))
+                    .on_hover_text(help::PRESET_NAME.text);
+                actions.save = ui
+                    .button(help::SAVE.label)
+                    .on_hover_text(help::SAVE.text)
+                    .clicked();
+            });
+            ui.horizontal(|ui| {
+                let current = exp.presets.get(exp.selected).cloned().unwrap_or_default();
+                egui::ComboBox::from_id_salt("presets")
+                    .selected_text(if current.is_empty() {
+                        "(aucun)"
+                    } else {
+                        &current
+                    })
+                    .show_ui(ui, |ui| {
+                        for (i, name) in exp.presets.iter().enumerate() {
+                            ui.selectable_value(&mut exp.selected, i, name);
+                        }
+                    });
+                if ui
+                    .button(help::LOAD.label)
+                    .on_hover_text(help::LOAD.text)
+                    .clicked()
+                    && !current.is_empty()
+                {
+                    actions.load = Some(current);
+                }
+                actions.refresh_presets = ui.button("actualiser").clicked();
+            });
+            actions.capture = ui
+                .add_enabled(
+                    exp.capture_available,
+                    egui::Button::new(help::CAPTURE.label),
+                )
+                .on_hover_text(help::CAPTURE.text)
+                .on_disabled_hover_text(
+                    "La surface de cette carte ne permet pas la copie de l'image.",
+                )
+                .clicked();
+            if !exp.status.is_empty() {
+                ui.label(&exp.status);
+            }
         });
     help::show(ctx, &mut s.show_help);
     actions
