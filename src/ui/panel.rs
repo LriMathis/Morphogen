@@ -108,3 +108,21 @@ pub fn show(ctx: &egui::Context, s: &mut Settings, stats: &Stats) -> Actions {
         });
     actions
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn les_polices_du_panneau_contiennent_les_lettres_accentuees() {
+        // Sans la fonctionnalité `default_fonts` d'egui, aucun glyphe : le texte s'affiche en rectangles.
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        let font = egui::FontId::proportional(14.0);
+        for c in "Morphogen : réinitialiser, pas-à-pas".chars() {
+            assert!(
+                ctx.fonts_mut(|f| f.has_glyph(&font, c)),
+                "glyphe manquant : {c:?}"
+            );
+        }
+    }
+}
