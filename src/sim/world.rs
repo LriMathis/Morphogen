@@ -47,11 +47,23 @@ pub struct WorldParams {
     pub seed_offset: u32,
     pub seed_count: u32,
     pub _pad_agents: u32,
-    // affichage
+    // microscope
     pub aspect_x: f32,
     pub aspect_y: f32,
-    pub trail_gain: f32,
-    pub _pad: f32,
+    /// Poids des traces dans la densité observée et le canal GFP.
+    pub trail_weight: f32,
+    /// Mode d'observation (`optics::BRIGHTFIELD` à `optics::RAW`).
+    pub mode: u32,
+    pub fluo_mask: u32,
+    pub exposure: f32,
+    pub bloom_threshold: f32,
+    pub bloom_knee: f32,
+    pub bloom_intensity: f32,
+    /// Largeur du bord doux de l'oculaire, en fraction de son rayon.
+    pub vignette: f32,
+    /// Taille de la cible de rendu en pixels.
+    pub screen_w: f32,
+    pub screen_h: f32,
 }
 
 impl WorldParams {

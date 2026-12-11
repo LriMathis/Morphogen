@@ -90,15 +90,54 @@ pub const TRAIL_FEED: Help = Help {
     text: "Couplage inverse : à chaque sous-pas, B reçoit traces x cette valeur. Les filaments fabriquent alors \
            du morphogène et dessinent des motifs dans le milieu. Au-delà d'environ 0.0005, B envahit tout.",
 };
-pub const TRAIL_GAIN: Help = Help {
-    label: "intensité des traces",
-    text: "Affichage seulement, sans effet sur la simulation : luminosité de la lueur orange, \
-           1 − exp(−intensité x traces). Augmenter pour voir les traces faibles.",
-};
 pub const AGENTS_RESET: Help = Help {
     label: "replacer les agents",
     text: "Replace tous les agents dans un disque central de rayon 256, orientés vers l'extérieur, et efface \
            les traces. Le réseau repousse depuis le centre.",
+};
+
+// Microscope : composition HDR, bloom, tonemapping ACES et oculaire. Sans effet sur la simulation.
+pub const MODE: Help = Help {
+    label: "mode d'observation",
+    text: "Touches 1 à 4. Fond clair : la lumière traverse l'échantillon coloré (hématoxyline violette sur B, \
+           éosine rose sur les traces), absorption de Beer-Lambert. Contraste de phase : fond gris, objets \
+           sombres cerclés d'un halo clair. Fond noir : seuls les bords diffusent la lumière. Fluorescence : \
+           chaque marqueur émet sa couleur sur fond noir.",
+};
+pub const CHANNELS: Help = Help {
+    label: "canaux",
+    text: "Fluorescence seulement. DAPI (bleu) marque le morphogène B, GFP (vert) les traces de Physarum, RFP \
+           (rouge) le nutriment consommé (1 − A). Les canaux s'additionnent ; en isoler un aide à lire l'image.",
+};
+pub const EXPOSURE: Help = Help {
+    label: "exposition",
+    text: "Gain de la caméra avant le tonemapping ACES. Plus haut : image plus claire, hautes lumières \
+           compressées vers le blanc. Utile en fond noir, où le signal est faible.",
+};
+pub const BLOOM_THRESHOLD: Help = Help {
+    label: "seuil du bloom",
+    text: "Luminosité (HDR) à partir de laquelle une zone déborde en halo lumineux, avec un raccord doux. \
+           Plus bas : plus de zones brillent. Le bloom se voit surtout en fluorescence.",
+};
+pub const BLOOM_INTENSITY: Help = Help {
+    label: "intensité du bloom",
+    text: "Force du halo ajouté à l'image. À 0, pas de bloom. Le halo est calculé sur une chaîne de cinq \
+           réductions de résolution, d'où sa largeur.",
+};
+pub const VIGNETTE: Help = Help {
+    label: "vignettage",
+    text: "Largeur du bord doux de l'oculaire, en fraction de son rayon. À 0, le cercle est net ; vers 1, \
+           l'image s'assombrit progressivement depuis le centre.",
+};
+pub const TRAIL_WEIGHT: Help = Help {
+    label: "poids des traces",
+    text: "Part des traces de Physarum dans l'image : densité colorée en fond clair, objets en contraste de \
+           phase et fond noir, canal GFP en fluorescence. Affichage seulement.",
+};
+pub const RAW: Help = Help {
+    label: "texture brute",
+    text: "Contourne le microscope : palette directe sur B et traces en orange, sans bloom, tonemapping ni \
+           oculaire. Sert à vérifier la simulation quand un rendu paraît faux.",
 };
 
 /// Sections de la fenêtre d'aide, dans l'ordre du panneau.
@@ -120,8 +159,20 @@ pub const SECTIONS: &[(&str, &[Help])] = &[
             DECAY,
             COUPLING,
             TRAIL_FEED,
-            TRAIL_GAIN,
             AGENTS_RESET,
+        ],
+    ),
+    (
+        "Microscope",
+        &[
+            MODE,
+            CHANNELS,
+            EXPOSURE,
+            BLOOM_THRESHOLD,
+            BLOOM_INTENSITY,
+            VIGNETTE,
+            TRAIL_WEIGHT,
+            RAW,
         ],
     ),
 ];
@@ -173,8 +224,15 @@ mod tests {
             "décroissance",
             "attrait du morphogène B",
             "traces vers B",
-            "intensité des traces",
             "replacer les agents",
+            "mode d'observation",
+            "canaux",
+            "exposition",
+            "seuil du bloom",
+            "intensité du bloom",
+            "vignettage",
+            "poids des traces",
+            "texture brute",
         ] {
             assert!(labels.contains(&expected), "aide manquante : {expected}");
         }

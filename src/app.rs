@@ -11,7 +11,7 @@ use winit::window::{Window, WindowId};
 
 use crate::gpu::context::{Gpu, create_instance};
 use crate::gpu::profiler::{Pass, Profiler};
-use crate::render::display::Display;
+use crate::render::post::Microscope;
 use crate::sim::clock::FixedClock;
 use crate::sim::medium::gpu::{InitMode, Medium};
 use crate::sim::medium::gray_scott::Params;
@@ -75,7 +75,7 @@ struct State {
     trail: Trail,
     medium: Medium,
     agents: Agents,
-    display: Display,
+    microscope: Microscope,
     profiler: Profiler,
     egui_ctx: egui::Context,
     egui_state: egui_winit::State,
@@ -115,7 +115,7 @@ impl State {
         let mut config = surface
             .get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
             .ok_or("surface incompatible avec l'adaptateur")?;
-        // Format 8 bits non sRGB : la palette est définie en valeurs d'affichage directes.
+        // Format 8 bits non sRGB : finish.wgsl encode lui-même le sRGB (courbe exacte).
         let caps = surface.get_capabilities(&gpu.adapter);
         let preferred = [
             wgpu::TextureFormat::Bgra8Unorm,
@@ -128,6 +128,13 @@ impl State {
         {
             config.format = *format;
         }
+        if config.format.is_srgb() {
+            eprintln!(
+                "Morphogen : seule une surface sRGB est disponible ({:?}) ; l'image sera encodée deux fois \
+                 et paraîtra délavée.",
+                config.format
+            );
+        }
         config.present_mode = wgpu::PresentMode::Fifo;
         surface.configure(&gpu.device, &config);
 
@@ -138,12 +145,20 @@ impl State {
             apply_settings(w, &settings);
             w.init_mode = InitMode::RandomSeeds as u32;
             w.seed = 1;
-            [w.aspect_x, w.aspect_y] = contain_aspect(config.width, config.height);
+            set_screen(w, config.width, config.height);
         }
         let trail = Trail::new(&gpu.device, SIM_SIZE);
         let medium = Medium::new(&gpu.device, SIM_SIZE, &world, &trail.map);
         let agents = Agents::new(&gpu.device, &mut world, &medium, &trail, AGENT_COUNT);
-        let display = Display::new(&gpu.device, config.format, &world, &medium, &trail.map);
+        let microscope = Microscope::new(
+            &gpu.device,
+            config.format,
+            &world,
+            &medium,
+            &trail.map,
+            config.width,
+            config.height,
+        );
         let profiler = Profiler::new(&gpu.device, &gpu.queue, gpu.timestamps);
 
         let egui_ctx = egui::Context::default();
@@ -165,7 +180,9 @@ impl State {
             gpu_medium_steps: 0,
             gpu_agents_ms: f32::NAN,
             gpu_trail_ms: f32::NAN,
-            gpu_display_ms: f32::NAN,
+            gpu_compose_ms: f32::NAN,
+            gpu_bloom_ms: f32::NAN,
+            gpu_finish_ms: f32::NAN,
         };
         println!("Morphogen : {}", stats.adapter);
         window.request_redraw();
@@ -179,7 +196,7 @@ impl State {
             trail,
             medium,
             agents,
-            display,
+            microscope,
             profiler,
             egui_ctx,
             egui_state,
@@ -210,8 +227,9 @@ impl State {
                     self.config.width = size.width;
                     self.config.height = size.height;
                     self.surface.configure(&self.gpu.device, &self.config);
-                    let w = self.world.edit();
-                    [w.aspect_x, w.aspect_y] = contain_aspect(size.width, size.height);
+                    self.microscope
+                        .resize(&self.gpu.device, size.width, size.height);
+                    set_screen(self.world.edit(), size.width, size.height);
                     self.window.request_redraw();
                 }
             }
@@ -225,6 +243,23 @@ impl State {
                     },
                 ..
             } if !response.consumed => self.settings.paused = !self.settings.paused,
+            // Touches 1 à 4 : mode d'observation. Seul un champ d'uniform change, aucune recompilation.
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        physical_key: PhysicalKey::Code(code),
+                        state: ElementState::Pressed,
+                        repeat: false,
+                        ..
+                    },
+                ..
+            } if !response.consumed => {
+                if let Some(mode) = mode_for_key(code) {
+                    self.settings.mode = mode;
+                    self.settings.raw = false;
+                    apply_settings(self.world.edit(), &self.settings);
+                }
+            }
             WindowEvent::MouseInput {
                 button: MouseButton::Left,
                 state,
@@ -409,12 +444,8 @@ impl State {
             }
             self.medium.encode(&mut encoder, substeps, ts(Pass::Medium));
         }
-        self.display.encode(
-            &mut encoder,
-            &target,
-            self.medium.current,
-            self.profiler.render_writes(),
-        );
+        self.microscope
+            .encode(&mut encoder, &target, self.medium.current, &self.profiler);
         let egui_commands = self.egui_renderer.update_buffers(
             &self.gpu.device,
             &self.gpu.queue,
@@ -459,7 +490,9 @@ impl State {
             self.stats.gpu_medium_steps = self.profiler.compute_steps;
             self.stats.gpu_agents_ms = self.profiler.agents_ms;
             self.stats.gpu_trail_ms = self.profiler.trail_ms;
-            self.stats.gpu_display_ms = self.profiler.display_ms;
+            self.stats.gpu_compose_ms = self.profiler.compose_ms;
+            self.stats.gpu_bloom_ms = self.profiler.bloom_ms;
+            self.stats.gpu_finish_ms = self.profiler.finish_ms;
             self.frames = 0;
             self.frame_accum_ms = 0.0;
         }
@@ -479,7 +512,57 @@ fn apply_settings(w: &mut WorldParams, s: &Settings) {
     w.set_agents(&s.agent_params());
     w.coupling = s.coupling;
     w.trail_feed = s.trail_feed;
-    w.trail_gain = s.trail_gain;
+    w.trail_weight = s.trail_weight;
+    w.mode = s.render_mode();
+    w.fluo_mask = s.fluo_mask();
+    w.exposure = s.exposure;
+    w.bloom_threshold = s.bloom_threshold;
+    w.bloom_knee = s.bloom_knee;
+    w.bloom_intensity = s.bloom_intensity;
+    w.vignette = s.vignette;
     w.brush_mode = s.brush_mode as u32;
     w.brush_radius = s.brush_radius;
+}
+
+/// Taille de la cible de rendu et cadrage du carré de simulation.
+fn set_screen(w: &mut WorldParams, width: u32, height: u32) {
+    [w.aspect_x, w.aspect_y] = contain_aspect(width, height);
+    w.screen_w = width as f32;
+    w.screen_h = height as f32;
+}
+
+/// Touches 1 à 4 vers les modes d'observation.
+fn mode_for_key(code: KeyCode) -> Option<u32> {
+    use crate::render::post::optics;
+    match code {
+        KeyCode::Digit1 | KeyCode::Numpad1 => Some(optics::BRIGHTFIELD),
+        KeyCode::Digit2 | KeyCode::Numpad2 => Some(optics::PHASE),
+        KeyCode::Digit3 | KeyCode::Numpad3 => Some(optics::DARKFIELD),
+        KeyCode::Digit4 | KeyCode::Numpad4 => Some(optics::FLUORESCENCE),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::post::optics;
+
+    #[test]
+    fn touches_1_a_4_vers_les_modes() {
+        assert_eq!(mode_for_key(KeyCode::Digit1), Some(optics::BRIGHTFIELD));
+        assert_eq!(mode_for_key(KeyCode::Digit2), Some(optics::PHASE));
+        assert_eq!(mode_for_key(KeyCode::Digit3), Some(optics::DARKFIELD));
+        assert_eq!(mode_for_key(KeyCode::Numpad4), Some(optics::FLUORESCENCE));
+        assert_eq!(mode_for_key(KeyCode::Digit5), None);
+        assert_eq!(mode_for_key(KeyCode::Space), None);
+    }
+
+    #[test]
+    fn taille_d_ecran_et_cadrage() {
+        let mut w = WorldParams::default();
+        set_screen(&mut w, 1600, 800);
+        assert_eq!([w.aspect_x, w.aspect_y], [2.0, 1.0]);
+        assert_eq!([w.screen_w, w.screen_h], [1600.0, 800.0]);
+    }
 }

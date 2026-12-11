@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Début et fin de chaque passe mesurée, dans l'ordre de `Pass`.
-const QUERY_COUNT: u32 = 8;
+const QUERY_COUNT: u32 = 12;
 
 /// Passes mesurées. Seul le premier tick de la frame est horodaté : les temps sont par tick.
 #[derive(Clone, Copy)]
@@ -13,6 +13,10 @@ pub enum Pass {
     Medium = 0,
     Agents = 1,
     Trail = 2,
+    Compose = 3,
+    /// Plusieurs passes : début de la première descente, fin de la dernière remontée.
+    Bloom = 4,
+    Finish = 5,
 }
 const READ_EVERY: u32 = 15;
 const IDLE: u8 = 0;
@@ -38,7 +42,9 @@ pub struct Profiler {
     pub compute_steps: u32,
     pub agents_ms: f32,
     pub trail_ms: f32,
-    pub display_ms: f32,
+    pub compose_ms: f32,
+    pub bloom_ms: f32,
+    pub finish_ms: f32,
 }
 
 impl Profiler {
@@ -75,7 +81,9 @@ impl Profiler {
             compute_steps: 0,
             agents_ms: f32::NAN,
             trail_ms: f32::NAN,
-            display_ms: f32::NAN,
+            compose_ms: f32::NAN,
+            bloom_ms: f32::NAN,
+            finish_ms: f32::NAN,
         }
     }
 
@@ -90,13 +98,21 @@ impl Profiler {
             })
     }
 
-    pub fn render_writes(&self) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+    /// `begin` / `end` : horodater le début ou la fin de cette passe (une mesure peut couvrir plusieurs passes).
+    pub fn render_writes(
+        &self,
+        pass: Pass,
+        begin: bool,
+        end: bool,
+    ) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        let first = pass as u32 * 2;
         self.queries
             .as_ref()
+            .filter(|_| begin || end)
             .map(|q| wgpu::RenderPassTimestampWrites {
                 query_set: &q.set,
-                beginning_of_pass_write_index: Some(6),
-                end_of_pass_write_index: Some(7),
+                beginning_of_pass_write_index: begin.then_some(first),
+                end_of_pass_write_index: end.then_some(first + 1),
             })
     }
 
@@ -155,7 +171,9 @@ impl Profiler {
                 };
                 self.agents_ms = agents(t[2], t[3]);
                 self.trail_ms = agents(t[4], t[5]);
-                self.display_ms = ms(t[6], t[7]);
+                self.compose_ms = ms(t[6], t[7]);
+                self.bloom_ms = ms(t[8], t[9]);
+                self.finish_ms = ms(t[10], t[11]);
             }
             q.read.unmap();
             self.state.store(IDLE, Ordering::Release);
