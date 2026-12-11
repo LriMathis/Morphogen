@@ -45,7 +45,10 @@ pub const AGENTS_ON: Help = Help {
 pub const BRUSH_MODE: Help = Help {
     label: "pinceau",
     text: "Effet du clic gauche. Morphogène B : dépose une tache (A = 0.5, B = 0.25) qui amorce un motif. \
-           Ensemencer : replace 2048 agents par frame, pris à tour de rôle, au hasard dans le disque du pinceau.",
+           Ensemencer : replace 2048 agents par frame dans le disque. Nutriment : double le feed local, \
+           les motifs y poussent plus vite ; il diffuse puis revient lentement à la normale. Toxine : tue B \
+           et fait fuir les agents ; elle diffuse et s'estompe. Gomme : remet le milieu à neuf et efface \
+           les traces dans le disque.",
 };
 pub const SENSOR_ANGLE: Help = Help {
     label: "angle des capteurs (°)",
@@ -140,6 +143,38 @@ pub const RAW: Help = Help {
            oculaire. Sert à vérifier la simulation quand un rendu paraît faux.",
 };
 
+// Expérience : reproductibilité et partage.
+pub const SEED: Help = Help {
+    label: "graine",
+    text: "Nombre qui fixe le tirage initial des graines du milieu et des agents. Même graine et mêmes \
+           réglages : la même expérience se rejoue à l'identique (hors traits de pinceau).",
+};
+pub const NEW_SEED: Help = Help {
+    label: "nouvelle graine",
+    text: "Passe à la graine suivante et réinitialise le milieu et les agents : une autre expérience \
+           avec les mêmes réglages.",
+};
+pub const PRESET_NAME: Help = Help {
+    label: "nom",
+    text: "Nom du fichier de preset (lettres, chiffres, - et _), enregistré dans presets/<nom>.morpho, \
+           un fichier texte lisible « clé = valeur ».",
+};
+pub const SAVE: Help = Help {
+    label: "sauvegarder",
+    text: "Écrit la graine et tous les réglages de l'expérience (milieu, Physarum, microscope) dans le \
+           fichier de preset. Les traits de pinceau ne sont pas enregistrés.",
+};
+pub const LOAD: Help = Help {
+    label: "charger",
+    text: "Relit le preset choisi, applique ses réglages et réinitialise le milieu et les agents avec sa \
+           graine : l'expérience repart du même état.",
+};
+pub const CAPTURE: Help = Help {
+    label: "capture PNG (P)",
+    text: "Enregistre l'image du microscope, à la résolution de la fenêtre, dans captures/. La copie est \
+           relue sans bloquer l'affichage, puis écrite en arrière-plan.",
+};
+
 /// Sections de la fenêtre d'aide, dans l'ordre du panneau.
 pub const SECTIONS: &[(&str, &[Help])] = &[
     (
@@ -161,6 +196,10 @@ pub const SECTIONS: &[(&str, &[Help])] = &[
             TRAIL_FEED,
             AGENTS_RESET,
         ],
+    ),
+    (
+        "Expérience",
+        &[SEED, NEW_SEED, PRESET_NAME, SAVE, LOAD, CAPTURE],
     ),
     (
         "Microscope",
@@ -233,6 +272,12 @@ mod tests {
             "vignettage",
             "poids des traces",
             "texture brute",
+            "graine",
+            "nouvelle graine",
+            "nom",
+            "sauvegarder",
+            "charger",
+            "capture PNG (P)",
         ] {
             assert!(labels.contains(&expected), "aide manquante : {expected}");
         }

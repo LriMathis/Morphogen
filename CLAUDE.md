@@ -62,15 +62,21 @@ src/
     profiler.rs            timestamp queries par passe, relecture non bloquante
   sim/
     clock.rs               horloge à pas fixe
-    medium/                Gray-Scott : référence CPU (gray_scott.rs), presets, motifs, medium.rs + medium.wgsl
-    microbes/              agents (étape 2)
+    world.rs + .wgsl       WorldParams, l'uniform unique de toutes les passes
+    medium/                Gray-Scott, nutriment et toxine : référence CPU (gray_scott.rs), presets, motifs, gpu.rs + medium.wgsl
+    microbes/              Physarum : référence CPU (physarum.rs), agents.rs + agents.wgsl (agents et traces)
   render/
-    display.rs + .wgsl     affichage du milieu
-    post/                  microscope (étape 3)
+    post/                  microscope : optics.rs (référence CPU), compose, bloom, finish (.wgsl)
+  experiment/
+    preset.rs              presets texte « clé = valeur » (lecture, écriture, validation)
+    limits.rs              plages des réglages, partagées par le panneau et les presets
+    png.rs                 encodeur PNG écrit à la main
+    capture.rs             capture PNG asynchrone
   ui/
-    panel.rs               panneau egui
+    panel.rs               panneau egui (réglages, fenêtres Physarum, Microscope, Expérience)
+    help.rs                aide des réglages (infobulles et fenêtre d'aide)
     brush.rs               pinceau
-presets/                   scénarios sauvegardés (étape 4)
+presets/                   presets de référence (*.morpho)
 ```
 
 ## Données GPU (référence)
@@ -238,3 +244,6 @@ automates cellulaires neuronaux (Growing NCA) ; Lenia ; monde 3D en tranches.
 - 11/12 : microscope en trois passes (composition HDR, bloom sur 5 niveaux depuis la demi-résolution, finition ACES + oculaire + sRGB manuel vers une surface 8 bits) ; la composition calcule ses coordonnées depuis la position du pixel, ce qui permet une parité exacte avec la référence CPU (origine : plan de l'étape 3).
 - 11/12 : microbes non dessinés en points instanciés à cette étape : avec 1 M d'agents, les traces les représentent déjà (origine : plan de l'étape 3).
 - 11/12 : réglages par défaut du microscope choisis sur un rendu réel (bloom 0.12, poids des traces 0.005) et non sur des valeurs théoriques : la remontée du bloom cumule ses 5 niveaux, et des traces de 50 à 200 saturaient le contraste de phase (origine : premier rendu de l'étape 3).
+- 11/12 : presets au format texte « clé = valeur » (`presets/<nom>.morpho`, ligne `format = morphogen-1`) lus et écrits à la main, et PNG encodé à la main sans compression : aucune dépendance nouvelle (origine : choix de l'utilisateur au début de l'étape 4).
+- 11/12 : le canal G du milieu porte la toxine (l'oxygène n'est pas modélisé au MVP) ; R est le nutriment, qui module le feed local (origine : plan de l'étape 4).
+- 11/12 : un preset enregistre la graine et les réglages, pas les traits de pinceau : il rejoue l'expérience à l'identique jusqu'au premier trait ; le self-test le vérifie au bit près (origine : plan de l'étape 4).

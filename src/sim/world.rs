@@ -13,6 +13,9 @@ pub enum BrushMode {
     #[default]
     Morphogen = 0,
     Agents = 1,
+    Nutrient = 2,
+    Toxin = 3,
+    Eraser = 4,
 }
 
 /// Miroir de `struct World` (world.wgsl).

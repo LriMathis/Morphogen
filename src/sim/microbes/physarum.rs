@@ -26,6 +26,14 @@ pub struct AgentParams {
 /// Dépôt maximal réglable dans le panneau.
 pub const MAX_DEPOSIT: f32 = 20.0;
 
+/// Répulsion par la toxine : retranchée du champ perçu, par unité de toxine.
+pub const TOX_REPEL: f32 = 50.0;
+
+/// Champ perçu par un capteur : traces + couplage x B − TOX_REPEL x toxine (même ordre que agents.wgsl).
+pub fn perceived(trail: f32, b: f32, toxin: f32, coupling: f32) -> f32 {
+    trail + coupling * b - TOX_REPEL * toxin
+}
+
 /// Valeurs de référence de Jones (2010).
 pub const JONES: AgentParams = AgentParams {
     sensor_angle: std::f32::consts::FRAC_PI_8, // 22.5°
@@ -186,6 +194,15 @@ mod tests {
         let (_, b) = step_agent(START, 0.0, &JONES, 1024, f(), 0.7);
         assert_eq!(a, JONES.turn_angle);
         assert_eq!(b, wrap(-JONES.turn_angle, std::f32::consts::TAU));
+    }
+
+    #[test]
+    fn la_toxine_fait_fuir_l_agent() {
+        // Traces égales devant et sur les côtés, toxine sous le capteur gauche : l'agent tourne à droite.
+        let sense = |_: u32, y: u32| perceived(10.0, 0.0, if y > 100 { 1.0 } else { 0.0 }, 20.0);
+        let (_, angle) = step_agent(START, 0.0, &JONES, 1024, sense, 0.1);
+        assert_eq!(angle, wrap(-JONES.turn_angle, std::f32::consts::TAU));
+        assert_eq!(perceived(10.0, 0.5, 0.0, 20.0), 20.0);
     }
 
     #[test]

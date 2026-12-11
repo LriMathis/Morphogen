@@ -14,6 +14,8 @@ pub enum InitMode {
     CenterSquare = 0,
     /// Graines réparties au hasard.
     RandomSeeds = 1,
+    /// Carré central, gradient de nutriment et carré de toxine (vérification de la chimie).
+    Chemistry = 2,
 }
 
 pub struct Medium {

@@ -24,7 +24,9 @@ pub fn laplacian(field: &[f32], w: usize, h: usize, x: usize, y: usize) -> f32 {
     -field[row + x] + LAPLACIAN_SIDE * sides + LAPLACIAN_DIAGONAL * diagonals
 }
 
-/// Un pas explicite : lit `a`, `b`, écrit `out_a`, `out_b`, sans allocation.
+/// Un pas explicite : lit `a`, `b`, écrit `out_a`, `out_b`, sans allocation. Gray-Scott sans nutriment ni
+/// toxine : la référence d'origine, à laquelle `step_full` est comparée (le self-test utilise `step_full`).
+#[cfg(test)]
 pub fn step(
     a: &[f32],
     b: &[f32],
@@ -42,6 +44,67 @@ pub fn step(
             out_a[i] = av + p.dt * (p.da * laplacian(a, w, h, x, y) - reaction + p.f * (1.0 - av));
             out_b[i] = bv + p.dt * (p.db * laplacian(b, w, h, x, y) + reaction - (p.k + p.f) * bv);
         }
+    }
+}
+
+// Chimie des canaux R (nutriment) et G (toxine), partagée avec medium.wgsl.
+/// Diffusion et retour vers 1 du nutriment.
+pub const NUTRIENT_DIFFUSION: f32 = 0.2;
+pub const NUTRIENT_RELAX: f32 = 0.002;
+/// Diffusion et décroissance de la toxine.
+pub const TOXIN_DIFFUSION: f32 = 0.1;
+pub const TOXIN_DECAY: f32 = 0.002;
+/// Supplément d'élimination de B par unité de toxine : `k_local = k + G x TOX_KILL`.
+pub const TOX_KILL: f32 = 0.03;
+
+/// Les quatre canaux du milieu : A, B, nutriment R, toxine G.
+pub struct Fields<'a> {
+    pub a: &'a [f32],
+    pub b: &'a [f32],
+    pub r: &'a [f32],
+    pub g: &'a [f32],
+}
+
+pub struct FieldsMut<'a> {
+    pub a: &'a mut [f32],
+    pub b: &'a mut [f32],
+    pub r: &'a mut [f32],
+    pub g: &'a mut [f32],
+}
+
+/// Un pas complet : Gray-Scott avec feed `f x R` et élimination `k + G x TOX_KILL` locaux, puis diffusion
+/// et retour vers 1 de R, diffusion et décroissance de G. Avec R = 1 et G = 0, A et B sont ceux de `step`.
+pub fn step_full(src: &Fields, out: &mut FieldsMut, w: usize, h: usize, p: &Params) {
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let (av, bv, rv, gv) = (src.a[i], src.b[i], src.r[i], src.g[i]);
+            let f = p.f * rv;
+            let k = p.k + gv * TOX_KILL;
+            let reaction = av * bv * bv;
+            out.a[i] =
+                av + p.dt * (p.da * laplacian(src.a, w, h, x, y) - reaction + f * (1.0 - av));
+            out.b[i] = bv + p.dt * (p.db * laplacian(src.b, w, h, x, y) + reaction - (k + f) * bv);
+            out.r[i] = rv
+                + p.dt
+                    * (NUTRIENT_DIFFUSION * laplacian(src.r, w, h, x, y)
+                        + NUTRIENT_RELAX * (1.0 - rv));
+            out.g[i] =
+                gv + p.dt * (TOXIN_DIFFUSION * laplacian(src.g, w, h, x, y) - TOXIN_DECAY * gv);
+        }
+    }
+}
+
+/// Effet d'un pinceau sur une cellule (a, b, r, g), dans son disque. Modes de `BrushMode` : 0 morphogène B,
+/// 2 nutriment, 3 toxine, 4 gomme ; les autres (1, ensemencement) ne touchent pas le milieu.
+pub fn apply_brush(mode: u32, cell: [f32; 4]) -> [f32; 4] {
+    let [a, b, r, g] = cell;
+    match mode {
+        0 => [0.5, 0.25, r, g],
+        2 => [a, b, 2.0, g],
+        3 => [a, b, r, 1.0],
+        4 => [1.0, 0.0, 1.0, 0.0],
+        _ => cell,
     }
 }
 
@@ -76,6 +139,75 @@ mod tests {
 
     fn close(x: f32, y: f32) -> bool {
         (x - y).abs() < 1e-6
+    }
+
+    /// Lance `step_full` sur des champs donnés et renvoie (a, b, r, g).
+    fn full(a: &[f32], b: &[f32], r: &[f32], g: &[f32], w: usize, h: usize) -> [Vec<f32>; 4] {
+        let n = w * h;
+        let (mut oa, mut ob, mut or, mut og) =
+            (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        step_full(
+            &Fields { a, b, r, g },
+            &mut FieldsMut {
+                a: &mut oa,
+                b: &mut ob,
+                r: &mut or,
+                g: &mut og,
+            },
+            w,
+            h,
+            &mitosis(),
+        );
+        [oa, ob, or, og]
+    }
+
+    #[test]
+    fn sans_nutriment_ni_toxine_step_full_egale_step() {
+        let (w, h) = (6, 5);
+        let a: Vec<f32> = (0..w * h).map(|i| 0.5 + 0.01 * i as f32).collect();
+        let b: Vec<f32> = (0..w * h).map(|i| 0.02 * (i % 7) as f32).collect();
+        let [oa, ob, or, og] = full(&a, &b, &vec![1.0; w * h], &vec![0.0; w * h], w, h);
+        let (ra, rb) = run(&a, &b, w, h);
+        assert_eq!(oa, ra);
+        assert_eq!(ob, rb);
+        assert!(or.iter().all(|v| *v == 1.0) && og.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn le_nutriment_augmente_le_feed_local() {
+        // A = 0.5 uniforme, B = 0 : seul le terme f x R x (1 − A) fait croître A.
+        let [plain, ..] = full(&[0.5; 9], &[0.0; 9], &[1.0; 9], &[0.0; 9], 3, 3);
+        let [fed, ..] = full(&[0.5; 9], &[0.0; 9], &[2.0; 9], &[0.0; 9], 3, 3);
+        assert!(
+            fed[4] > plain[4] && plain[4] > 0.5,
+            "{} {}",
+            fed[4],
+            plain[4]
+        );
+    }
+
+    #[test]
+    fn la_toxine_fait_decroitre_b() {
+        let [_, clean, ..] = full(&[0.5; 9], &[0.2; 9], &[1.0; 9], &[0.0; 9], 3, 3);
+        let [_, poisoned, ..] = full(&[0.5; 9], &[0.2; 9], &[1.0; 9], &[1.0; 9], 3, 3);
+        assert!(poisoned[4] < clean[4], "{} {}", poisoned[4], clean[4]);
+    }
+
+    #[test]
+    fn le_nutriment_revient_vers_un_et_la_toxine_decroit() {
+        let [_, _, r, g] = full(&[1.0; 9], &[0.0; 9], &[2.0; 9], &[1.0; 9], 3, 3);
+        assert!(r[4] < 2.0 && r[4] > 1.0, "{}", r[4]);
+        assert!(g[4] < 1.0 && g[4] > 0.0, "{}", g[4]);
+    }
+
+    #[test]
+    fn effet_de_chaque_pinceau() {
+        let cell = [0.3, 0.2, 1.4, 0.5]; // a, b, r, g
+        assert_eq!(apply_brush(0, cell), [0.5, 0.25, 1.4, 0.5]);
+        assert_eq!(apply_brush(1, cell), cell);
+        assert_eq!(apply_brush(2, cell), [0.3, 0.2, 2.0, 0.5]);
+        assert_eq!(apply_brush(3, cell), [0.3, 0.2, 1.4, 1.0]);
+        assert_eq!(apply_brush(4, cell), [1.0, 0.0, 1.0, 0.0]);
     }
 
     #[test]

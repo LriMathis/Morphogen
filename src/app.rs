@@ -9,17 +9,17 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+use crate::experiment::capture::Capture;
+use crate::experiment::{apply_settings, preset};
 use crate::gpu::context::{Gpu, create_instance};
 use crate::gpu::profiler::{Pass, Profiler};
 use crate::render::post::Microscope;
 use crate::sim::clock::FixedClock;
 use crate::sim::medium::gpu::{InitMode, Medium};
-use crate::sim::medium::gray_scott::Params;
-use crate::sim::medium::presets::{DA, DB};
 use crate::sim::microbes::agents::{Agents, Trail};
 use crate::sim::world::{BrushMode, World, WorldParams};
 use crate::ui::brush::{Brush, contain_aspect};
-use crate::ui::panel::{self, Settings, Stats};
+use crate::ui::panel::{self, ExperimentUi, Settings, Stats};
 
 const SIM_SIZE: u32 = 1024;
 /// Population fixe de Physarum (étape 2 : 1 M d'agents).
@@ -84,7 +84,10 @@ struct State {
     settings: Settings,
     stats: Stats,
     brush: Brush,
-    seed: u32,
+    experiment: ExperimentUi,
+    capture: Capture,
+    /// Traces à effacer dans la prochaine frame encodée, que les agents tournent ou non.
+    clear_trail: bool,
     seed_offset: u32,
     last: Instant,
     frames: u32,
@@ -135,6 +138,13 @@ impl State {
                 config.format
             );
         }
+        // Capture PNG : la surface doit pouvoir être copiée ; sinon le bouton est désactivé.
+        // Il faut aussi un format 8 bits RGBA ou BGRA : la relecture suppose 4 octets par pixel.
+        let capture_available = caps.usages.contains(wgpu::TextureUsages::COPY_SRC)
+            && crate::experiment::capture::capturable(config.format);
+        if capture_available {
+            config.usage |= wgpu::TextureUsages::COPY_SRC;
+        }
         config.present_mode = wgpu::PresentMode::Fifo;
         surface.configure(&gpu.device, &config);
 
@@ -144,7 +154,7 @@ impl State {
             let w = world.edit();
             apply_settings(w, &settings);
             w.init_mode = InitMode::RandomSeeds as u32;
-            w.seed = 1;
+            w.seed = settings.seed;
             set_screen(w, config.width, config.height);
         }
         let trail = Trail::new(&gpu.device, SIM_SIZE);
@@ -205,7 +215,15 @@ impl State {
             settings,
             stats,
             brush: Brush::default(),
-            seed: 2,
+            capture: Capture::default(),
+            clear_trail: false,
+            experiment: ExperimentUi {
+                name: "essai".to_string(),
+                presets: preset::list(),
+                selected: 0,
+                status: String::new(),
+                capture_available,
+            },
             seed_offset: 0,
             last: Instant::now(),
             frames: 0,
@@ -258,6 +276,11 @@ impl State {
                     self.settings.mode = mode;
                     self.settings.raw = false;
                     apply_settings(self.world.edit(), &self.settings);
+                } else if code == KeyCode::KeyP
+                    && self.experiment.capture_available
+                    && let Some(message) = self.capture.request()
+                {
+                    self.experiment.status = message;
                 }
             }
             WindowEvent::MouseInput {
@@ -307,6 +330,65 @@ impl State {
         true
     }
 
+    /// Actions de la fenêtre Expérience. Les fichiers ne sont lus ou écrits qu'au clic, jamais par frame.
+    /// Une nouvelle graine ou un preset chargé demandent une réinitialisation complète (`reset` des deux).
+    fn handle_experiment(&mut self, actions: &mut panel::Actions) {
+        if actions.new_seed {
+            self.settings.next_seed();
+            self.experiment.status = format!("graine {}", self.settings.seed);
+            actions.reset = true;
+            actions.agents_reset = true;
+        }
+        if actions.capture
+            && let Some(message) = self.capture.request()
+        {
+            self.experiment.status = message;
+        }
+        if actions.save {
+            self.experiment.status = match preset::save(&self.experiment.name, &self.settings) {
+                Ok(path) => {
+                    self.experiment.presets = preset::list();
+                    // La liste est triée : on la recale sur le preset qui vient d'être écrit.
+                    if let Some(i) = self
+                        .experiment
+                        .presets
+                        .iter()
+                        .position(|n| *n == self.experiment.name)
+                    {
+                        self.experiment.selected = i;
+                    }
+                    format!("preset écrit : {}", path.display())
+                }
+                Err(e) => e,
+            };
+        }
+        if actions.refresh_presets {
+            self.experiment.presets = preset::list();
+        }
+        if let Some(name) = actions.load.take() {
+            match preset::load(&name) {
+                Ok((loaded, warnings)) => {
+                    // L'état de l'interface n'est pas dans le preset : on garde celui en cours.
+                    self.settings = loaded.with_ui_of(&self.settings);
+                    apply_settings(self.world.edit(), &self.settings);
+                    actions.reset = true;
+                    actions.agents_reset = true;
+                    self.experiment.name = name.clone();
+                    self.experiment.status = if warnings.is_empty() {
+                        format!("preset « {name} » chargé (graine {})", self.settings.seed)
+                    } else {
+                        format!(
+                            "preset « {name} » chargé, {} avertissement(s) : {}",
+                            warnings.len(),
+                            warnings.join(" ; ")
+                        )
+                    };
+                }
+                Err(e) => self.experiment.status = e,
+            }
+        }
+    }
+
     /// Calcule et affiche une frame ; renvoie false s'il ne faut pas redemander de redraw tout de suite.
     fn frame(&mut self) -> bool {
         let now = Instant::now();
@@ -317,23 +399,30 @@ impl State {
         let raw_input = self.egui_state.take_egui_input(&self.window);
         let mut actions = panel::Actions::default();
         let mut output = self.egui_ctx.run_ui(raw_input, |ui| {
-            actions = panel::show(ui.ctx(), &mut self.settings, &self.stats);
+            actions = panel::show(
+                ui.ctx(),
+                &mut self.settings,
+                &self.stats,
+                &mut self.experiment,
+            );
         });
         self.egui_state
             .handle_platform_output(&self.window, output.platform_output);
         if actions.params_changed || actions.world_changed {
             apply_settings(self.world.edit(), &self.settings);
         }
+        self.handle_experiment(&mut actions);
+        // La graine est fixe : réinitialiser rejoue le même tirage ; seule « nouvelle graine » la change.
         if actions.reset || actions.agents_reset {
             let w = self.world.edit();
             w.init_mode = InitMode::RandomSeeds as u32;
-            w.seed = self.seed;
-            self.seed = self.seed.wrapping_add(1);
+            w.seed = self.settings.seed;
             if actions.reset {
                 self.medium.reset();
             }
             if actions.agents_reset {
                 self.agents.reset();
+                self.clear_trail = true;
             }
         }
         if actions.step {
@@ -421,6 +510,9 @@ impl State {
         let agents_on = ticks > 0 && self.settings.agents_on;
         let trail_on = ticks > 0;
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        if std::mem::take(&mut self.clear_trail) {
+            self.trail.clear(&mut encoder);
+        }
         // Par tick : agents, traces, puis milieu. Seul le premier tick est horodaté.
         for tick in 0..ticks.max(1) {
             let ts = |pass| {
@@ -431,12 +523,8 @@ impl State {
                 }
             };
             if agents_on {
-                self.agents.encode_update(
-                    &mut encoder,
-                    &self.trail,
-                    self.medium.current,
-                    ts(Pass::Agents),
-                );
+                self.agents
+                    .encode_update(&mut encoder, self.medium.current, ts(Pass::Agents));
             }
             if trail_on {
                 self.agents
@@ -446,6 +534,9 @@ impl State {
         }
         self.microscope
             .encode(&mut encoder, &target, self.medium.current, &self.profiler);
+        // Capture avant egui : l'image du microscope, sans le panneau.
+        self.capture
+            .encode(&self.gpu.device, &mut encoder, &frame.texture);
         let egui_commands = self.egui_renderer.update_buffers(
             &self.gpu.device,
             &self.gpu.queue,
@@ -481,6 +572,9 @@ impl State {
         self.window.pre_present_notify();
         self.gpu.queue.present(frame);
         self.profiler.after_submit(&self.gpu.device);
+        if let Some(message) = self.capture.after_submit(&self.gpu.device) {
+            self.experiment.status = message;
+        }
 
         self.frames += 1;
         self.frame_accum_ms += elapsed_ms;
@@ -498,30 +592,6 @@ impl State {
         }
         true
     }
-}
-
-/// Recopie les réglages du panneau dans l'uniform (milieu, Physarum, pinceau, affichage).
-fn apply_settings(w: &mut WorldParams, s: &Settings) {
-    w.set_medium(&Params {
-        f: s.f,
-        k: s.k,
-        da: DA,
-        db: DB,
-        dt: 1.0,
-    });
-    w.set_agents(&s.agent_params());
-    w.coupling = s.coupling;
-    w.trail_feed = s.trail_feed;
-    w.trail_weight = s.trail_weight;
-    w.mode = s.render_mode();
-    w.fluo_mask = s.fluo_mask();
-    w.exposure = s.exposure;
-    w.bloom_threshold = s.bloom_threshold;
-    w.bloom_knee = s.bloom_knee;
-    w.bloom_intensity = s.bloom_intensity;
-    w.vignette = s.vignette;
-    w.brush_mode = s.brush_mode as u32;
-    w.brush_radius = s.brush_radius;
 }
 
 /// Taille de la cible de rendu et cadrage du carré de simulation.
