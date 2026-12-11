@@ -24,6 +24,7 @@ const CAPACITY: u32 = 1048576u;     // = CAPACITY de bacteria.rs
 const SEED_ENERGY: f32 = 0.5;       // = SEED_ENERGY
 const CHEMO_GAIN: f32 = 50.0;       // = CHEMO_GAIN
 const CONSUME_SCALE: f32 = 4096.0;  // = CONSUME_SCALE
+const BASAL_NUTRIENT: f32 = 1.0;    // = BASAL_NUTRIENT : seul l'excédent nourrit
 const DEFAULT_GENOME: u32 = 0x88888888u;
 const COLOR_SCALE: f32 = 256.0;     // = optics::COLOR_SCALE
 
@@ -67,9 +68,9 @@ fn mutate(genome: u32, rate: f32, s: ptr<function, u32>) -> u32 {
 }
 
 fn hue_rgb(h: f32) -> vec3f {
-  // Teinte saturée à 75 % : rouge, jaune, vert, cyan, bleu, magenta.
+  // Teinte saturée à 90 % : rouge, jaune, vert, cyan, bleu, magenta (affichage seulement, hors référence CPU).
   let k = (vec3f(5.0, 3.0, 1.0) + h * 6.0) % 6.0;
-  return 1.0 - 0.75 * clamp(min(k, 4.0 - k), vec3f(0.0), vec3f(1.0));
+  return 1.0 - 0.9 * clamp(min(k, 4.0 - k), vec3f(0.0), vec3f(1.0));
 }
 
 fn deposit_color(p: vec2f, size: u32, genome: u32) {
@@ -110,9 +111,9 @@ fn update(@builtin(global_invocation_id) gid: vec3u) {
   let speed = 0.2 + 1.3 * unit(g.x, 0u);
   let tumble = 0.02 + 0.3 * unit(g.x, 1u);
   let affinity = unit(g.x, 2u);
-  let division = 1.0 + 2.0 * unit(g.x, 3u);
+  let division = 0.6 + 1.2 * unit(g.x, 3u);
   let resistance = unit(g.x, 4u);
-  let efficiency = 0.02 + 0.08 * unit(g.x, 7u);
+  let efficiency = 0.05 + 0.15 * unit(g.x, 7u);
 
   let p_tumble = clamp(tumble * (1.0 - affinity * clamp((r - memory) * CHEMO_GAIN, 0.0, 1.0)), 0.0, 1.0);
   var rng = g.z;
@@ -121,7 +122,7 @@ fn update(@builtin(global_invocation_id) gid: vec3u) {
   let roll_toxin = rand01(&rng);
   let angle = select(st.z, TAU * roll_angle, roll_tumble < p_tumble);
   let pos = vec2f(wrapf(st.x + speed * cos(angle), s), wrapf(st.y + speed * sin(angle), s));
-  let eaten = efficiency * r;
+  let eaten = efficiency * max(r - BASAL_NUTRIENT, 0.0);
   let energy = st.w + eaten - world.bact_move_cost * speed;
   atomicAdd(&consumed[c.y * size + c.x], u32(eaten * CONSUME_SCALE + 0.5));
 

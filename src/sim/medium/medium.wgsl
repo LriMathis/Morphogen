@@ -15,7 +15,7 @@ fn load(c: vec2i, size: vec2i) -> vec4f {
 
 // Chimie de gray_scott.rs (step_full).
 const NUTRIENT_DIFFUSION = 0.2;
-const NUTRIENT_RELAX = 0.002;
+const NUTRIENT_RELAX = 0.0002;
 const TOXIN_DIFFUSION = 0.1;
 const TOXIN_DECAY = 0.002;
 const TOX_KILL = 0.03;

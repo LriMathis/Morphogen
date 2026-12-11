@@ -10,6 +10,8 @@ pub const CAPACITY: u32 = 1 << 20;
 pub const SEED_ENERGY: f32 = 0.5;
 /// Gain de la chimiotaxie : une hausse de nutriment de 1/CHEMO_GAIN par pas suffit à freiner la culbute.
 pub const CHEMO_GAIN: f32 = 50.0;
+/// Niveau de base du nutriment (valeur de repos de R) : seul l'excédent nourrit les bactéries.
+pub const BASAL_NUTRIENT: f32 = 1.0;
 /// Virgule fixe de la consommation de nutriment (comme le dépôt de Physarum).
 pub const CONSUME_SCALE: f32 = 4096.0;
 
@@ -70,10 +72,10 @@ pub fn traits(genome: u32) -> Traits {
         speed: 0.2 + 1.3 * unit(genome, SPEED),
         tumble: 0.02 + 0.3 * unit(genome, TUMBLE),
         affinity: unit(genome, AFFINITY),
-        division: 1.0 + 2.0 * unit(genome, DIVISION),
+        division: 0.6 + 1.2 * unit(genome, DIVISION),
         resistance: unit(genome, RESISTANCE),
         hue: unit(genome, HUE),
-        efficiency: 0.02 + 0.08 * unit(genome, EFFICIENCY),
+        efficiency: 0.05 + 0.15 * unit(genome, EFFICIENCY),
     }
 }
 
@@ -155,7 +157,7 @@ pub fn step_bacterium(
         wrap(b.pos[0] + t.speed * angle.cos(), s),
         wrap(b.pos[1] + t.speed * angle.sin(), s),
     ];
-    let eaten = t.efficiency * r;
+    let eaten = t.efficiency * (r - BASAL_NUTRIENT).max(0.0);
     let energy = b.energy + eaten - p.move_cost * t.speed;
     let fate = if roll_toxin < toxin * (1.0 - t.resistance) || energy <= 0.0 {
         Fate::Die
@@ -286,37 +288,27 @@ mod tests {
     }
 
     #[test]
-    fn nutrition_proportionnelle_au_nutriment_et_a_l_efficacite() {
+    fn nutrition_proportionnelle_a_l_excedent_de_nutriment() {
+        // Seul l'excédent au-dessus du niveau de base nourrit : le fond de la boîte (R = 1) n'est pas
+        // de la nourriture, seules les sources posées au pinceau le sont.
         let t = traits(DEFAULT_GENOME);
-        let (_, _, eaten1) = step_bacterium(
-            &bacterium(DEFAULT_GENOME, 1.0),
-            1.0,
-            0.0,
-            &PARAMS,
-            64,
-            &mut 1,
-        );
-        let (_, _, eaten2) = step_bacterium(
-            &bacterium(DEFAULT_GENOME, 1.0),
-            2.0,
-            0.0,
-            &PARAMS,
-            64,
-            &mut 1,
-        );
-        assert!((eaten1 - t.efficiency).abs() < 1e-6, "{eaten1}");
-        assert!((eaten2 - 2.0 * eaten1).abs() < 1e-6);
+        let eat =
+            |r: f32| step_bacterium(&bacterium(DEFAULT_GENOME, 1.0), r, 0.0, &PARAMS, 64, &mut 1).2;
+        assert_eq!(eat(BASAL_NUTRIENT), 0.0);
+        assert_eq!(eat(0.5), 0.0);
+        assert!((eat(1.5) - 0.5 * t.efficiency).abs() < 1e-6, "{}", eat(1.5));
+        assert!((eat(2.0) - 2.0 * eat(1.5)).abs() < 1e-6);
         let (b, _, _) = step_bacterium(
             &bacterium(DEFAULT_GENOME, 1.0),
-            1.0,
+            1.5,
             0.0,
             &PARAMS,
             64,
             &mut 1,
         );
-        let expected = 1.0 + t.efficiency - PARAMS.move_cost * t.speed;
+        let expected = 1.0 + 0.5 * t.efficiency - PARAMS.move_cost * t.speed;
         assert!((b.energy - expected).abs() < 1e-6, "{}", b.energy);
-        assert_eq!(b.memory, 1.0);
+        assert_eq!(b.memory, 1.5);
     }
 
     #[test]

@@ -21,7 +21,7 @@ const FLUO_B = 4.0;
 const FLUO_A = 2.0;
 const BACT_OD = 1.5;
 const BACT_DENSITY = 0.3;
-const FLUO_BACT = 1.5;
+const FLUO_BACT = 0.6;
 const COLOR_SCALE = 256.0;
 
 // Traces : plus proche cellule, repli torique comme l'adressage Repeat de l'échantillonneur.

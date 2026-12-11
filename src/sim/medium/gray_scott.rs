@@ -50,7 +50,8 @@ pub fn step(
 // Chimie des canaux R (nutriment) et G (toxine), partagée avec medium.wgsl.
 /// Diffusion et retour vers 1 du nutriment.
 pub const NUTRIENT_DIFFUSION: f32 = 0.2;
-pub const NUTRIENT_RELAX: f32 = 0.002;
+/// Lent : une source posée au pinceau nourrit les bactéries plusieurs secondes (environ 5000 sous-pas).
+pub const NUTRIENT_RELAX: f32 = 0.0002;
 /// Diffusion et décroissance de la toxine.
 pub const TOXIN_DIFFUSION: f32 = 0.1;
 pub const TOXIN_DECAY: f32 = 0.002;

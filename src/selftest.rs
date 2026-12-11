@@ -1176,6 +1176,10 @@ fn compare_bacteria_pool(gpu: &Gpu) -> Result<PoolOutcome, String> {
         w.bact_mutation = 0.05;
         w.bact_move_cost = 0.01;
         [w.brush_x, w.brush_y, w.brush_radius] = [128.0, 128.0, 30.0];
+        // Source de nutriment sous le pinceau pendant toute l'expérience : seul l'excédent au-dessus du
+        // niveau de base nourrit, sans elle la colonie meurt de faim.
+        w.brush_active = 1;
+        w.brush_mode = BrushMode::Nutrient as u32;
     }
     let trail = Trail::new(&gpu.device, POOL_SIZE);
     let mut medium = Medium::new(&gpu.device, POOL_SIZE, &world, &trail);

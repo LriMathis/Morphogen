@@ -57,7 +57,8 @@ pub const FLUO_A: f32 = 2.0;
 /// Bactéries : absorption en fond clair, poids dans la densité, gain en fluorescence.
 pub const BACT_OD: f32 = 1.5;
 pub const BACT_DENSITY: f32 = 0.3;
-pub const FLUO_BACT: f32 = 1.5;
+/// Modéré : au-delà, ACES compresse les lignées vers le blanc (constaté sur un rendu réel).
+pub const FLUO_BACT: f32 = 0.6;
 
 /// Quantité de bactéries d'une cellule : le canal le plus fort de leur couleur cumulée.
 pub fn bact_amount(c: Rgb) -> f32 {
