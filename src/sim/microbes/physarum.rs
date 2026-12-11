@@ -23,30 +23,35 @@ pub struct AgentParams {
 
 /// Valeurs de référence de Jones (2010).
 pub const JONES: AgentParams = AgentParams {
-    sensor_angle: 0.392_699_1, // 22.5°
+    sensor_angle: std::f32::consts::FRAC_PI_8, // 22.5°
     sensor_dist: 9.0,
-    turn_angle: 0.785_398_2, // 45°
+    turn_angle: std::f32::consts::FRAC_PI_4, // 45°
     step: 1.0,
     deposit: 5.0,
     decay: 0.1,
 };
 
-pub fn to_fixed(_v: f32) -> u32 {
-    0
+/// Valeur positive vers la virgule fixe, arrondie au plus proche.
+pub fn to_fixed(v: f32) -> u32 {
+    (v * FIXED_SCALE + 0.5) as u32
 }
 
-pub fn from_fixed(_v: u32) -> f32 {
-    0.0
+pub fn from_fixed(v: u32) -> f32 {
+    v as f32 / FIXED_SCALE
 }
 
-/// Repli torique dans [0, size).
-pub fn wrap(v: f32, _size: f32) -> f32 {
-    v
+/// Repli torique dans [0, size). Même formule que le WGSL (pas de `rem_euclid`, absent du WGSL) ;
+/// l'arrondi peut donner exactement `size` pour un petit négatif : ramené à 0.
+pub fn wrap(v: f32, size: f32) -> f32 {
+    let r = v - size * (v / size).floor();
+    if r >= size { 0.0 } else { r }
 }
 
 /// Cellule qui contient le point (x, y) du monde torique.
-pub fn cell(_x: f32, _y: f32, _size: u32) -> (u32, u32) {
-    (0, 0)
+pub fn cell(x: f32, y: f32, size: u32) -> (u32, u32) {
+    let s = size as f32;
+    let c = |v: f32| (wrap(v, s) as u32).min(size - 1);
+    (c(x), c(y))
 }
 
 /// Un pas d'agent : perception (3 capteurs), rotation, déplacement torique.
@@ -54,34 +59,85 @@ pub fn cell(_x: f32, _y: f32, _size: u32) -> (u32, u32) {
 pub fn step_agent(
     pos: [f32; 2],
     angle: f32,
-    _p: &AgentParams,
-    _size: u32,
-    _sense: impl Fn(u32, u32) -> f32,
-    _rand: f32,
+    p: &AgentParams,
+    size: u32,
+    sense: impl Fn(u32, u32) -> f32,
+    rand: f32,
 ) -> ([f32; 2], f32) {
-    (pos, angle)
+    let sense_at = |a: f32| {
+        let (cx, cy) = cell(
+            pos[0] + p.sensor_dist * a.cos(),
+            pos[1] + p.sensor_dist * a.sin(),
+            size,
+        );
+        sense(cx, cy)
+    };
+    let front = sense_at(angle);
+    let left = sense_at(angle + p.sensor_angle);
+    let right = sense_at(angle - p.sensor_angle);
+
+    let mut a = angle;
+    if front > left && front > right {
+        // tout droit
+    } else if front < left && front < right {
+        a += if rand < 0.5 {
+            p.turn_angle
+        } else {
+            -p.turn_angle
+        };
+    } else if left > right {
+        a += p.turn_angle;
+    } else if right > left {
+        a -= p.turn_angle;
+    }
+    // Angle gardé dans [0, 2π) : sans cela il grandit sans fin et perd sa précision en f32.
+    let a = wrap(a, std::f32::consts::TAU);
+    let s = size as f32;
+    (
+        [
+            wrap(pos[0] + p.step * a.cos(), s),
+            wrap(pos[1] + p.step * a.sin(), s),
+        ],
+        a,
+    )
 }
 
 /// Traces : moyenne 3x3 torique, décroissance, puis ajout du dépôt de la cellule (en virgule fixe).
 pub fn diffuse_decay(
-    _trail: &[f32],
-    _deposit: &[u32],
-    _out: &mut [f32],
-    _w: usize,
-    _h: usize,
-    _decay: f32,
+    trail: &[f32],
+    deposit: &[u32],
+    out: &mut [f32],
+    w: usize,
+    h: usize,
+    decay: f32,
 ) {
+    for y in 0..h {
+        for x in 0..w {
+            // Même ordre de sommation que trail.wgsl : ligne du dessus, puis la sienne, puis celle du dessous.
+            let mut sum = 0.0;
+            for dy in [h - 1, 0, 1] {
+                let row = ((y + dy) % h) * w;
+                for dx in [w - 1, 0, 1] {
+                    sum += trail[row + (x + dx) % w];
+                }
+            }
+            let i = y * w + x;
+            out[i] = sum / 9.0 * (1.0 - decay) + from_fixed(deposit[i]);
+        }
+    }
 }
 
 /// Vrai si l'agent `i` fait partie des `count` agents réensemencés à partir de `offset` (tampon circulaire de `n`).
-pub fn in_seed_range(_i: u32, _offset: u32, _count: u32, _n: u32) -> bool {
-    false
+pub fn in_seed_range(i: u32, offset: u32, count: u32, n: u32) -> bool {
+    (i + n - offset) % n < count
 }
 
 /// Générateur PCG : avance l'état d'un agent et renvoie un tirage dans [0, 1).
 pub fn rand01(state: &mut u32) -> f32 {
-    *state = state.wrapping_add(1);
-    2.0
+    *state = state.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    let word = ((*state >> ((*state >> 28) + 4)) ^ *state).wrapping_mul(277_803_737);
+    let out = (word >> 22) ^ word;
+    (out >> 8) as f32 / 16_777_216.0
 }
 
 #[cfg(test)]
@@ -111,10 +167,11 @@ mod tests {
 
     #[test]
     fn tourne_vers_le_capteur_le_plus_fort() {
-        let (_, left) = step_agent(START, 0.0, &JONES, 1024, field(1.0, 3.0, 2.0), 0.9);
+        // Centre entre les deux : l'agent suit le capteur latéral le plus fort, sans tirage.
+        let (_, left) = step_agent(START, 0.0, &JONES, 1024, field(2.0, 3.0, 1.0), 0.9);
         assert_eq!(left, JONES.turn_angle);
-        let (_, right) = step_agent(START, 0.0, &JONES, 1024, field(1.0, 2.0, 3.0), 0.9);
-        assert_eq!(right, -JONES.turn_angle);
+        let (_, right) = step_agent(START, 0.0, &JONES, 1024, field(2.0, 1.0, 3.0), 0.1);
+        assert_eq!(right, wrap(-JONES.turn_angle, std::f32::consts::TAU));
     }
 
     #[test]
@@ -123,7 +180,7 @@ mod tests {
         let (_, a) = step_agent(START, 0.0, &JONES, 1024, f(), 0.2);
         let (_, b) = step_agent(START, 0.0, &JONES, 1024, f(), 0.7);
         assert_eq!(a, JONES.turn_angle);
-        assert_eq!(b, -JONES.turn_angle);
+        assert_eq!(b, wrap(-JONES.turn_angle, std::f32::consts::TAU));
     }
 
     #[test]
@@ -138,7 +195,7 @@ mod tests {
     #[test]
     fn repli_torique_au_bord() {
         let (pos, _) = step_agent([1023.8, 5.5], 0.0, &JONES, 1024, |_, _| 0.0, 0.0);
-        // Champ nul partout : départage aléatoire, la direction tourne de 45° ; le point sort à droite.
+        // Champ nul partout : égalité sans centre plus faible, l'agent va tout droit et sort à droite.
         assert!(pos[0] >= 0.0 && pos[0] < 1.0, "{pos:?}");
         assert_eq!(wrap(-0.5, 1024.0), 1023.5);
         assert_eq!(wrap(1024.0, 1024.0), 0.0);
@@ -181,7 +238,10 @@ mod tests {
     #[test]
     fn virgule_fixe_aller_retour_et_somme_independante_de_l_ordre() {
         for v in [0.0, 1.0, 5.0, 0.123_456, 1000.5] {
-            assert!((from_fixed(to_fixed(v)) - v).abs() <= 0.5 / FIXED_SCALE, "{v}");
+            assert!(
+                (from_fixed(to_fixed(v)) - v).abs() <= 0.5 / FIXED_SCALE,
+                "{v}"
+            );
         }
         let deposits = [to_fixed(5.0), to_fixed(0.3), to_fixed(1.7), to_fixed(2.2)];
         let forward = deposits.iter().fold(0u32, |s, d| s.wrapping_add(*d));

@@ -16,7 +16,39 @@ pub enum BrushMode {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct WorldParams {
-    pub _todo: f32,
+    // milieu
+    pub f: f32,
+    pub k: f32,
+    pub da: f32,
+    pub db: f32,
+    pub dt: f32,
+    pub brush_x: f32,
+    pub brush_y: f32,
+    pub brush_radius: f32,
+    pub brush_active: u32,
+    pub brush_mode: u32,
+    pub seed: u32,
+    pub init_mode: u32,
+    // Physarum
+    pub sensor_angle: f32,
+    pub sensor_dist: f32,
+    pub turn_angle: f32,
+    pub step_len: f32,
+    pub deposit: f32,
+    pub decay: f32,
+    /// Poids du morphogène B dans le champ perçu par les agents.
+    pub coupling: f32,
+    /// Apport des traces au morphogène B (couplage inverse, 0 par défaut).
+    pub trail_feed: f32,
+    pub agent_count: u32,
+    pub seed_offset: u32,
+    pub seed_count: u32,
+    pub agents_on: u32,
+    // affichage
+    pub aspect_x: f32,
+    pub aspect_y: f32,
+    pub trail_gain: f32,
+    pub _pad: f32,
 }
 
 #[cfg(test)]
