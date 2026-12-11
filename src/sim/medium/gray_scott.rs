@@ -1,0 +1,106 @@
+//! Référence CPU du modèle de Gray-Scott. `medium.wgsl` doit reproduire exactement ce calcul.
+//! Grille torique, laplacien 3x3 : centre -1, côtés 0.2, diagonales 0.05.
+
+#[derive(Clone, Copy, Debug)]
+pub struct Params {
+    pub f: f32,
+    pub k: f32,
+    pub da: f32,
+    pub db: f32,
+    pub dt: f32,
+}
+
+pub fn laplacian(_field: &[f32], _w: usize, _h: usize, _x: usize, _y: usize) -> f32 {
+    f32::NAN
+}
+
+/// Un pas explicite : lit `a`, `b`, écrit `out_a`, `out_b`, sans allocation.
+pub fn step(
+    _a: &[f32],
+    _b: &[f32],
+    _out_a: &mut [f32],
+    _out_b: &mut [f32],
+    _w: usize,
+    _h: usize,
+    _p: &Params,
+) {
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::medium::presets::{DA, DB, MITOSIS};
+
+    fn mitosis() -> Params {
+        Params {
+            f: MITOSIS.f,
+            k: MITOSIS.k,
+            da: DA,
+            db: DB,
+            dt: 1.0,
+        }
+    }
+
+    fn run(a: &[f32], b: &[f32], w: usize, h: usize) -> (Vec<f32>, Vec<f32>) {
+        let mut oa = vec![0.0; w * h];
+        let mut ob = vec![0.0; w * h];
+        step(a, b, &mut oa, &mut ob, w, h, &mitosis());
+        (oa, ob)
+    }
+
+    fn close(x: f32, y: f32) -> bool {
+        (x - y).abs() < 1e-6
+    }
+
+    #[test]
+    fn laplacien_nul_sur_champ_uniforme() {
+        let field = vec![0.7; 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                assert!(close(laplacian(&field, 4, 4, x, y), 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn a1_b0_est_un_point_fixe() {
+        let (oa, ob) = run(&[1.0; 64], &[0.0; 64], 8, 8);
+        assert!(oa.iter().all(|&v| close(v, 1.0)));
+        assert!(ob.iter().all(|&v| close(v, 0.0)));
+    }
+
+    #[test]
+    fn grille_3x3_valeurs_calculees_a_la_main() {
+        let mut b = [0.0; 9];
+        b[4] = 1.0; // centre (1,1)
+        let (oa, ob) = run(&[1.0; 9], &b, 3, 3);
+        let p = mitosis();
+        assert!(close(oa[4], 0.0)); // A' = 1 + (0 - 1 + f*0)
+        assert!(close(ob[4], 1.5 - (p.k + p.f))); // B' = 1 + (0.5*(-1) + 1 - (k+f))
+        assert!(close(ob[1], 0.1)); // côté : 0.5 * 0.2
+        assert!(close(ob[0], 0.025)); // diagonale : 0.5 * 0.05
+    }
+
+    #[test]
+    fn bords_toriques_gauche_droite() {
+        let (w, h) = (5, 5);
+        let mut b = vec![0.0; w * h];
+        b[2 * w] = 1.0; // (0,2)
+        let (_, ob) = run(&vec![1.0; w * h], &b, w, h);
+        assert!(close(ob[2 * w + 4], 0.1)); // (4,2) voisin par repli
+        assert!(close(ob[4], 0.0)); // (4,0) hors voisinage
+    }
+
+    #[test]
+    fn coin_torique_et_grille_non_carree() {
+        // 6 x 4 : une inversion de w et h serait détectée.
+        let (w, h) = (6, 4);
+        let mut b = vec![0.0; w * h];
+        b[0] = 1.0; // (0,0)
+        let (_, ob) = run(&vec![1.0; w * h], &b, w, h);
+        assert!(close(ob[(h - 1) * w + (w - 1)], 0.025)); // (w-1,h-1) : diagonale par repli
+        assert!(close(ob[w - 1], 0.1)); // (w-1,0) : côté par repli
+        assert!(close(ob[(h - 1) * w], 0.1)); // (0,h-1) : côté par repli
+        assert!(close(ob[3], 0.0)); // (3,0) hors voisinage
+    }
+}
