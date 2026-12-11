@@ -315,9 +315,9 @@ pub fn show(ctx: &egui::Context, s: &mut Settings, stats: &Stats) -> Actions {
             changed |= slider(
                 ui,
                 &mut s.trail_weight,
-                0.001..=0.1,
+                0.0005..=0.05,
                 &help::TRAIL_WEIGHT,
-                None,
+                Some(4),
             );
             changed |= ui
                 .checkbox(&mut s.raw, help::RAW.label)
