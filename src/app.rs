@@ -9,6 +9,7 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
+use crate::experiment::capture::Capture;
 use crate::experiment::{apply_settings, preset};
 use crate::gpu::context::{Gpu, create_instance};
 use crate::gpu::profiler::{Pass, Profiler};
@@ -84,6 +85,7 @@ struct State {
     stats: Stats,
     brush: Brush,
     experiment: ExperimentUi,
+    capture: Capture,
     seed_offset: u32,
     last: Instant,
     frames: u32,
@@ -133,6 +135,11 @@ impl State {
                  et paraîtra délavée.",
                 config.format
             );
+        }
+        // Capture PNG : la surface doit pouvoir être copiée ; sinon le bouton est désactivé.
+        let capture_available = caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
+        if capture_available {
+            config.usage |= wgpu::TextureUsages::COPY_SRC;
         }
         config.present_mode = wgpu::PresentMode::Fifo;
         surface.configure(&gpu.device, &config);
@@ -204,12 +211,13 @@ impl State {
             settings,
             stats,
             brush: Brush::default(),
+            capture: Capture::default(),
             experiment: ExperimentUi {
                 name: "essai".to_string(),
                 presets: preset::list(),
                 selected: 0,
                 status: String::new(),
-                capture_available: false,
+                capture_available,
             },
             seed_offset: 0,
             last: Instant::now(),
@@ -263,6 +271,8 @@ impl State {
                     self.settings.mode = mode;
                     self.settings.raw = false;
                     apply_settings(self.world.edit(), &self.settings);
+                } else if code == KeyCode::KeyP && self.experiment.capture_available {
+                    self.capture.request();
                 }
             }
             WindowEvent::MouseInput {
@@ -320,6 +330,9 @@ impl State {
             self.experiment.status = format!("graine {}", self.settings.seed);
             actions.reset = true;
             actions.agents_reset = true;
+        }
+        if actions.capture {
+            self.capture.request();
         }
         if actions.save {
             self.experiment.status = match preset::save(&self.experiment.name, &self.settings) {
@@ -507,6 +520,9 @@ impl State {
         }
         self.microscope
             .encode(&mut encoder, &target, self.medium.current, &self.profiler);
+        // Capture avant egui : l'image du microscope, sans le panneau.
+        self.capture
+            .encode(&self.gpu.device, &mut encoder, &frame.texture);
         let egui_commands = self.egui_renderer.update_buffers(
             &self.gpu.device,
             &self.gpu.queue,
@@ -542,6 +558,9 @@ impl State {
         self.window.pre_present_notify();
         self.gpu.queue.present(frame);
         self.profiler.after_submit(&self.gpu.device);
+        if let Some(message) = self.capture.after_submit(&self.gpu.device) {
+            self.experiment.status = message;
+        }
 
         self.frames += 1;
         self.frame_accum_ms += elapsed_ms;
