@@ -22,10 +22,13 @@ fn cell_of(p: vec2f, size: u32) -> vec2u {
   return min(vec2u(u32(wrapf(p.x, s)), u32(wrapf(p.y, s))), vec2u(size - 1u));
 }
 
-// Champ perçu : traces + couplage x morphogène B du milieu.
+const TOX_REPEL: f32 = 50.0; // = TOX_REPEL de physarum.rs
+
+// Champ perçu (`perceived` de physarum.rs) : traces + couplage x B − TOX_REPEL x toxine.
 fn sense(p: vec2f, a: f32, size: u32) -> f32 {
   let c = cell_of(p + world.sensor_dist * vec2f(cos(a), sin(a)), size);
-  return trail[c.y * size + c.x] + world.coupling * textureLoad(medium, vec2i(c), 0).w;
+  let m = textureLoad(medium, vec2i(c), 0);
+  return trail[c.y * size + c.x] + world.coupling * m.w - TOX_REPEL * m.y;
 }
 
 // PCG, identique à `rand01` de physarum.rs.
@@ -114,6 +117,9 @@ fn trail_commit(@builtin(global_invocation_id) gid: vec3u) {
   let size = textureDimensions(medium).x;
   if (gid.x >= size || gid.y >= size) { return; }
   let i = gid.y * size + gid.x;
-  trail[i] = trail_tmp[i];
+  // Gomme (pinceau 4) : les traces du disque sont effacées.
+  let erased = world.brush_active != 0u && world.brush_mode == 4u
+    && distance(vec2f(gid.xy), vec2f(world.brush_x, world.brush_y)) < world.brush_radius;
+  trail[i] = select(trail_tmp[i], 0.0, erased);
   atomicStore(&deposit[i], 0u);
 }

@@ -6,9 +6,17 @@
 @group(0) @binding(2) var dst: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(3) var<storage, read> trail: array<f32>;
 
-fn load(c: vec2i, size: vec2i) -> vec2f {
-  return textureLoad(src, (c + size) % size, 0).zw;
+// Canaux : r = nutriment, g = toxine, b = morphogène A, a = morphogène B.
+fn load(c: vec2i, size: vec2i) -> vec4f {
+  return textureLoad(src, (c + size) % size, 0);
 }
+
+// Chimie de gray_scott.rs (step_full).
+const NUTRIENT_DIFFUSION = 0.2;
+const NUTRIENT_RELAX = 0.002;
+const TOXIN_DIFFUSION = 0.1;
+const TOXIN_DECAY = 0.002;
+const TOX_KILL = 0.03;
 
 @compute @workgroup_size(8, 8)
 fn step_main(@builtin(global_invocation_id) gid: vec3u) {
@@ -23,21 +31,34 @@ fn step_main(@builtin(global_invocation_id) gid: vec3u) {
                 + load(c + vec2i(-1, 1), size) + load(c + vec2i(1, 1), size);
   let lap = -center + 0.2 * sides + 0.05 * diagonals;
 
-  let a = center.x;
-  let b = center.y;
+  let r = center.x;
+  let g = center.y;
+  let a = center.z;
+  let b = center.w;
+  // Feed et élimination locaux : avec R = 1 et G = 0, ce sont exactement f et k.
+  let f = world.f * r;
+  let k = world.k + g * TOX_KILL;
   let reaction = a * b * b;
-  var na = a + world.dt * (world.da * lap.x - reaction + world.f * (1.0 - a));
-  var nb = b + world.dt * (world.db * lap.y + reaction - (world.k + world.f) * b);
+  var na = a + world.dt * (world.da * lap.z - reaction + f * (1.0 - a));
+  var nb = b + world.dt * (world.db * lap.w + reaction - (k + f) * b);
+  var nr = r + world.dt * (NUTRIENT_DIFFUSION * lap.x + NUTRIENT_RELAX * (1.0 - r));
+  var ng = g + world.dt * (TOXIN_DIFFUSION * lap.y - TOXIN_DECAY * g);
 
   // Couplage inverse : les traces nourrissent B. Avec trail_feed = 0, nb est inchangé à l'identique.
   nb += world.dt * world.trail_feed * trail[c.y * size.x + c.x];
 
+  // Pinceaux : 0 morphogène B, 2 nutriment, 3 toxine, 4 gomme (1 ensemence les agents, ailleurs).
   let brush = vec2f(world.brush_x, world.brush_y);
-  if (world.brush_active != 0u && world.brush_mode == 0u && distance(vec2f(c), brush) < world.brush_radius) {
-    na = 0.5;
-    nb = 0.25;
+  if (world.brush_active != 0u && distance(vec2f(c), brush) < world.brush_radius) {
+    switch world.brush_mode {
+      case 0u: { na = 0.5; nb = 0.25; }
+      case 2u: { nr = 2.0; }
+      case 3u: { ng = 1.0; }
+      case 4u: { na = 1.0; nb = 0.0; nr = 1.0; ng = 0.0; }
+      default: {}
+    }
   }
-  textureStore(dst, c, vec4f(1.0, 1.0, na, nb));
+  textureStore(dst, c, vec4f(nr, ng, na, nb));
 }
 
 fn hash(q: vec2u) -> f32 {
@@ -49,9 +70,13 @@ fn hash(q: vec2u) -> f32 {
 }
 
 const SEED_HALF = 6; // = SEED_HALF de patterns.rs
+const TOXIN_OFFSET = 10; // = TOXIN_OFFSET de patterns.rs
+const TOXIN_HALF = 8; // = TOXIN_HALF de patterns.rs
 
 // init_mode 0 : carré central de demi-côté SEED_HALF (motif du self-test, identique au CPU).
 // init_mode 1 : graines carrées réparties au hasard sur une grille de blocs de 64 px.
+// init_mode 2 : carré central, nutriment en gradient horizontal et carré de toxine (test de la chimie).
+// Partout ailleurs : nutriment R = 1, toxine G = 0.
 @compute @workgroup_size(8, 8)
 fn init_main(@builtin(global_invocation_id) gid: vec3u) {
   let size = vec2i(textureDimensions(dst));
@@ -59,7 +84,7 @@ fn init_main(@builtin(global_invocation_id) gid: vec3u) {
   if (c.x >= size.x || c.y >= size.y) { return; }
 
   var seeded = false;
-  if (world.init_mode == 0u) {
+  if (world.init_mode == 0u || world.init_mode == 2u) {
     let d = abs(c - size / 2);
     seeded = d.x < SEED_HALF && d.y < SEED_HALF;
   } else {
@@ -67,5 +92,11 @@ fn init_main(@builtin(global_invocation_id) gid: vec3u) {
     let local = abs(c % 64 - vec2i(32));
     seeded = hash(vec2u(block)) < 0.2 && local.x < 6 && local.y < 6;
   }
-  textureStore(dst, c, select(vec4f(1.0, 1.0, 1.0, 0.0), vec4f(1.0, 1.0, 0.5, 0.25), seeded));
+  var state = select(vec4f(1.0, 0.0, 1.0, 0.0), vec4f(1.0, 0.0, 0.5, 0.25), seeded);
+  if (world.init_mode == 2u) {
+    state.x = 1.0 + f32(c.x) / 256.0;
+    let t = abs(c - size / 2 - vec2i(TOXIN_OFFSET, 0));
+    state.y = select(0.0, 1.0, t.x < TOXIN_HALF && t.y < TOXIN_HALF);
+  }
+  textureStore(dst, c, state);
 }
