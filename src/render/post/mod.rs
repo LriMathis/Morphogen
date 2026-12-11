@@ -9,8 +9,7 @@ use crate::sim::medium::gpu::Medium;
 use crate::sim::world::{World, shader_module};
 
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-/// Niveaux de la chaîne de bloom : demi-résolution, puis /4, /8, /16, /32.
-const BLOOM_LEVELS: usize = 5;
+use optics::{BLOOM_LEVELS, bloom_sizes};
 
 const FULLSCREEN: &str = include_str!("fullscreen.wgsl");
 
@@ -126,9 +125,11 @@ fn fullscreen_pass(
 }
 
 /// Ressources qui dépendent de la taille de la cible.
-struct Sized {
+struct SizeDependent {
     scene_view: wgpu::TextureView,
     mip_views: Vec<wgpu::TextureView>,
+    /// Niveau 0 du bloom après remontée, relu par le self-test.
+    bloom0: wgpu::Texture,
     /// Descente : `down[0]` lit la scène, `down[i]` lit le niveau i - 1.
     down: Vec<wgpu::BindGroup>,
     /// Remontée : `up[i]` lit le niveau i + 1 et s'ajoute au niveau i.
@@ -136,7 +137,7 @@ struct Sized {
     finish: wgpu::BindGroup,
 }
 
-/// Ce qu'il faut pour recréer `Sized` au redimensionnement.
+/// Ce qu'il faut pour recréer `SizeDependent` au redimensionnement.
 struct SizedInputs {
     world: wgpu::Buffer,
     /// ClampToEdge : le bloom ne doit pas ramener la lumière du bord opposé de l'écran.
@@ -154,7 +155,7 @@ pub struct Microscope {
     finish_pipeline: wgpu::RenderPipeline,
     /// Un bind group de composition par texture d'état du milieu.
     compose_groups: [wgpu::BindGroup; 2],
-    sized: Sized,
+    sized: SizeDependent,
 }
 
 impl Microscope {
@@ -314,6 +315,11 @@ impl Microscope {
         self.sized = self.inputs.build(device, width, height);
     }
 
+    /// Niveau 0 de la chaîne de bloom (demi-résolution), après remontée.
+    pub fn bloom_level0(&self) -> &wgpu::Texture {
+        &self.sized.bloom0
+    }
+
     /// Composition, bloom et finition vers `target`. `medium_state` : texture courante du milieu.
     pub fn encode(
         &self,
@@ -375,24 +381,26 @@ fn hdr_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture 
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: HDR_FORMAT,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
 }
 
 impl SizedInputs {
-    fn build(&self, device: &wgpu::Device, width: u32, height: u32) -> Sized {
+    fn build(&self, device: &wgpu::Device, width: u32, height: u32) -> SizeDependent {
         let scene_view = hdr_texture(device, width, height).create_view(&Default::default());
-        let mut sizes = Vec::with_capacity(BLOOM_LEVELS);
-        let (mut w, mut h) = (width.max(1), height.max(1));
-        for _ in 0..BLOOM_LEVELS {
-            w = (w / 2).max(1);
-            h = (h / 2).max(1);
-            sizes.push((w, h));
-        }
-        let mip_views: Vec<wgpu::TextureView> = sizes
+        // Taille impaire : la cible fait floor(src / 2), l'échantillonnage se décale d'au plus un
+        // demi-texel source, invisible sur un halo.
+        let sizes = bloom_sizes(width, height);
+        let mips: Vec<wgpu::Texture> = sizes
             .iter()
-            .map(|&(w, h)| hdr_texture(device, w, h).create_view(&Default::default()))
+            .map(|&(w, h)| hdr_texture(device, w, h))
+            .collect();
+        let mip_views: Vec<wgpu::TextureView> = mips
+            .iter()
+            .map(|t| t.create_view(&Default::default()))
             .collect();
 
         // Bind group de bloom : source, et `info` = taille de la cible, taille d'un texel de la source.
@@ -469,9 +477,10 @@ impl SizedInputs {
                 },
             ],
         });
-        Sized {
+        SizeDependent {
             scene_view,
             mip_views,
+            bloom0: mips[0].clone(),
             down,
             up,
             finish,

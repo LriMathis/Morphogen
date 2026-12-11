@@ -1,9 +1,11 @@
-//! Self-test sans fenêtre, deux vérifications GPU contre la référence CPU :
+//! Self-test sans fenêtre, vérifications GPU contre la référence CPU :
 //! 1. parité de formule : état Rgba32Float, SELF_TEST_STEPS pas, écart attendu de l'ordre de 1e-6 ;
 //! 2. chemin d'affichage : état Rgba16Float (format réel de l'application), 1 pas, écart dû à l'arrondi f16 ;
 //! 3. traces de Physarum : TRAIL_PASSES passes de flou et décroissance, GPU contre `diffuse_decay` ;
-//! 5. microscope : composition puis finition (bloom à 0) des 4 modes et du mode brut, GPU contre `optics.rs`.
-//! 4. agents : un pas de AGENT_TEST_COUNT agents (capteurs, couplage au morphogène B, dépôt), GPU contre `step_agent`.
+//! 4. agents : un pas de AGENT_TEST_COUNT agents (capteurs, couplage au morphogène B, dépôt), GPU contre `step_agent` ;
+//! 5. microscope : composition puis finition (bloom à 0) des 4 modes, de masques de fluorescence partiels
+//!    et du mode brut, GPU contre `optics.rs` ;
+//! 6. bloom : scène uniforme, niveau 0 attendu après descente et remontée (`optics::bloom_of_uniform`).
 //!
 //! Sur de nombreux pas, l'écart f16 grandit (la dynamique de Turing amplifie les arrondis) : ce n'est pas
 //! une erreur de formule, d'où la séparation des deux vérifications (décision du 11/12).
@@ -29,6 +31,13 @@ pub const TOLERANCE_F32: f32 = 1e-4;
 pub const TOLERANCE_F16: f32 = 1e-3;
 /// Microscope : écart toléré en niveaux de 8 bits (arrondis f16 de la scène et de l'écriture 8 bits).
 pub const TOLERANCE_POST: u8 = 2;
+/// Intensité du bloom pour la vérification sur scène uniforme. Avec l'exposition BLOOM_EXPOSURE, l'image
+/// reste dans la partie raide d'ACES : une erreur de quelques pour cent sur le halo y devient visible
+/// (à l'exposition normale, la saturation la masquait).
+const TEST_BLOOM: f32 = 1.0;
+/// Écart relatif toléré sur le niveau 0 du bloom (cumul des arrondis f16 sur les 9 passes).
+pub const TOLERANCE_BLOOM: f32 = 1e-2;
+const BLOOM_EXPOSURE: f32 = 0.2;
 /// Pas de Gray-Scott avant l'observation : le carré central s'est développé en motif.
 const POST_STEPS: u32 = 300;
 /// Couplage inverse vérifié sur des traces non nulles.
@@ -131,14 +140,22 @@ fn run_inner() -> Result<bool, String> {
     );
 
     let mut post_ok = true;
-    for (mode, name) in [
-        (optics::BRIGHTFIELD, "fond clair"),
-        (optics::PHASE, "contraste de phase"),
-        (optics::DARKFIELD, "fond noir"),
-        (optics::FLUORESCENCE, "fluorescence"),
-        (optics::RAW, "brut"),
+    let all = optics::DAPI | optics::GFP | optics::RFP;
+    for (mode, mask, name) in [
+        (optics::BRIGHTFIELD, all, "fond clair"),
+        (optics::PHASE, all, "contraste de phase"),
+        (optics::DARKFIELD, all, "fond noir"),
+        (optics::FLUORESCENCE, all, "fluorescence"),
+        // Masques partiels : des bits de canal inversés côté WGSL seraient visibles.
+        (
+            optics::FLUORESCENCE,
+            optics::DAPI | optics::RFP,
+            "fluorescence DAPI + RFP",
+        ),
+        (optics::FLUORESCENCE, optics::GFP, "fluorescence GFP"),
+        (optics::RAW, all, "brut"),
     ] {
-        let error = compare_post(&gpu, mode)?;
+        let (error, _) = compare_post(&gpu, mode, mask, 0.0)?;
         let ok = error <= TOLERANCE_POST;
         post_ok &= ok;
         println!(
@@ -148,7 +165,16 @@ fn run_inner() -> Result<bool, String> {
         );
     }
 
-    let passed = formula_ok && display_ok && fed_ok && trail_ok && agents_ok && post_ok;
+    let (bloom, level0) = compare_post(&gpu, optics::BRIGHTFIELD, all, TEST_BLOOM)?;
+    let bloom_ok = bloom <= TOLERANCE_POST && level0 < TOLERANCE_BLOOM;
+    println!(
+        "[{}] bloom (scène uniforme, {} niveaux) : niveau 0 écart relatif {level0:.2e} (tolérance \
+         {TOLERANCE_BLOOM:.0e}), image finale écart max {bloom} niveau(x) (tolérance {TOLERANCE_POST})",
+        verdict(bloom_ok),
+        optics::BLOOM_LEVELS,
+    );
+
+    let passed = formula_ok && display_ok && fed_ok && trail_ok && agents_ok && post_ok && bloom_ok;
     println!(
         "Self-test GPU/CPU : {}",
         if passed { "RÉUSSI" } else { "ÉCHEC" }
@@ -518,16 +544,23 @@ fn read_texture(gpu: &Gpu, texture: &wgpu::Texture, texel_bytes: u32) -> Result<
 
 /// Rend un mode du microscope sur SELF_TEST_SIZE² pixels (une cellule par pixel) et renvoie l'écart
 /// maximal, en niveaux de 8 bits, avec la référence CPU appliquée à l'état réel du milieu.
-fn compare_post(gpu: &Gpu, mode: u32) -> Result<u8, String> {
+///
+/// `bloom > 0` : vérification du bloom. Le milieu n'est pas initialisé (textures nulles, A = B = 0) et les
+/// traces sont nulles : en fond clair, la scène vaut LIGHT partout, et le niveau 0 du bloom vaut
+/// `bloom_of_uniform(LIGHT)` ; seul le centre de l'oculaire (r < 0.75) est comparé.
+/// Renvoie l'écart de l'image finale (niveaux de 8 bits) et, si `bloom > 0`, l'écart relatif du niveau 0.
+fn compare_post(gpu: &Gpu, mode: u32, fluo_mask: u32, bloom: f32) -> Result<(u8, f32), String> {
     let n = SELF_TEST_SIZE;
     let size = n as u32;
     let mut world = World::new(&gpu.device);
     let look = optics::Look {
         mode,
-        fluo_mask: optics::DAPI | optics::GFP | optics::RFP,
+        fluo_mask,
         trail_weight: 0.02,
     };
-    let (exposure, vignette) = (1.3, 0.25);
+    let (threshold, knee) = (0.5, 0.25);
+    let exposure = if bloom > 0.0 { BLOOM_EXPOSURE } else { 1.3 };
+    let vignette = 0.25;
     {
         let w = world.edit();
         w.set_medium(&self_test_params());
@@ -536,16 +569,20 @@ fn compare_post(gpu: &Gpu, mode: u32) -> Result<u8, String> {
         w.fluo_mask = look.fluo_mask;
         w.trail_weight = look.trail_weight;
         w.exposure = exposure;
-        w.bloom_threshold = 1.0;
-        w.bloom_knee = 0.5;
-        w.bloom_intensity = 0.0; // bloom calculé mais non ajouté : la finition reste comparable
+        w.bloom_threshold = threshold;
+        w.bloom_knee = knee;
+        w.bloom_intensity = bloom; // à 0, le bloom est calculé mais non ajouté
         w.vignette = vignette;
         [w.aspect_x, w.aspect_y] = [1.0, 1.0];
         [w.screen_w, w.screen_h] = [n as f32, n as f32];
     }
     world.upload(&gpu.queue);
     let trail_buffers = Trail::new(&gpu.device, size);
-    let trail = noise(n * n, 17, 60.0);
+    let trail = if bloom > 0.0 {
+        vec![0.0; n * n]
+    } else {
+        noise(n * n, 17, 60.0)
+    };
     gpu.queue
         .write_buffer(&trail_buffers.map, 0, bytemuck::cast_slice(&trail));
     let mut medium = Medium::new(&gpu.device, size, &world, &trail_buffers.map);
@@ -575,7 +612,9 @@ fn compare_post(gpu: &Gpu, mode: u32) -> Result<u8, String> {
     });
     let profiler = Profiler::new(&gpu.device, &gpu.queue, false);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    medium.encode(&mut encoder, POST_STEPS, None);
+    if bloom == 0.0 {
+        medium.encode(&mut encoder, POST_STEPS, None);
+    }
     microscope.encode(
         &mut encoder,
         &target.create_view(&Default::default()),
@@ -594,6 +633,20 @@ fn compare_post(gpu: &Gpu, mode: u32) -> Result<u8, String> {
         trail: trail[i],
     };
     let image = read_texture(gpu, &target, 4)?;
+    let level0 = if bloom > 0.0 {
+        let texels = read_texture(gpu, microscope.bloom_level0(), 8)?;
+        let texels: &[u16] = bytemuck::cast_slice(&texels);
+        let scene =
+            optics::compose(&look, sample(0), |_, _| 0.0).map(|v| half::f16::from_f32(v).to_f32());
+        let want = optics::bloom_of_uniform(scene, threshold, knee);
+        texels
+            .chunks(4)
+            .flat_map(|t| (0..3).map(move |c| (c, half::f16::from_bits(t[c]).to_f32())))
+            .map(|(c, got)| (got - want[c]).abs() / want[c].max(1e-3))
+            .fold(0.0, f32::max)
+    } else {
+        0.0
+    };
 
     let wrap = |v: i32| v.rem_euclid(n as i32) as usize;
     let mut max_error = 0u8;
@@ -611,10 +664,14 @@ fn compare_post(gpu: &Gpu, mode: u32) -> Result<u8, String> {
             let r = ((x as f32 + 0.5 - half_size).powi(2) + (y as f32 + 0.5 - half_size).powi(2))
                 .sqrt()
                 / half_size;
+            if bloom > 0.0 && r >= 0.75 {
+                continue;
+            }
+            let glow = optics::bloom_of_uniform(scene, threshold, knee);
             let expected = optics::finish(
                 scene,
-                [0.0; 3],
-                0.0,
+                glow,
+                bloom,
                 exposure,
                 optics::vignette(r, vignette),
                 mode == optics::RAW,
@@ -626,5 +683,5 @@ fn compare_post(gpu: &Gpu, mode: u32) -> Result<u8, String> {
             }
         }
     }
-    Ok(max_error)
+    Ok((max_error, level0))
 }

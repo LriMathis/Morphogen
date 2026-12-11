@@ -49,6 +49,36 @@ pub const RFP_COLOR: Rgb = [1.0, 0.25, 0.2];
 pub const FLUO_B: f32 = 4.0;
 pub const FLUO_A: f32 = 2.0;
 
+/// Niveaux de la chaîne de bloom : demi-résolution, puis /4, /8, /16, /32.
+pub const BLOOM_LEVELS: usize = 5;
+// Poids écrits en dur dans bloom.wgsl ; ici, leur somme est vérifiée par `cargo test`.
+#[cfg_attr(not(test), allow(dead_code))]
+/// Poids du filtre de descente 13 taps (Jimenez 2014) : centre, 4 coins à ±2, 4 côtés à ±2, 4 internes à ±1.
+pub const DOWN13_WEIGHTS: [f32; 4] = [0.125, 0.031_25, 0.062_5, 0.125];
+#[cfg_attr(not(test), allow(dead_code))]
+/// Tente 3x3 de la remontée : centre, 4 côtés, 4 coins (divisés par 16).
+pub const TENT_WEIGHTS: [f32; 3] = [4.0 / 16.0, 2.0 / 16.0, 1.0 / 16.0];
+
+/// Tailles des niveaux de bloom pour une cible `width` x `height` (chacune au moins 1x1).
+pub fn bloom_sizes(width: u32, height: u32) -> [(u32, u32); BLOOM_LEVELS] {
+    let mut sizes = [(1, 1); BLOOM_LEVELS];
+    let (mut w, mut h) = (width.max(1), height.max(1));
+    for size in &mut sizes {
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+        *size = (w, h);
+    }
+    sizes
+}
+
+/// Valeur finale du niveau 0 pour une scène uniforme `c` : chaque niveau garde `c x facteur`, et la
+/// remontée additive les cumule.
+pub fn bloom_of_uniform(c: Rgb, threshold: f32, knee: f32) -> Rgb {
+    let bright = c[0].max(c[1]).max(c[2]);
+    let f = threshold_factor(bright, threshold, knee);
+    c.map(|v| v * f * BLOOM_LEVELS as f32)
+}
+
 /// Tonemapping ACES, approximation de Narkowicz (2015), borné dans [0, 1].
 pub fn aces(x: f32) -> f32 {
     ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0)
@@ -77,7 +107,9 @@ pub fn soft_threshold(x: f32, threshold: f32, knee: f32) -> f32 {
 // Référence de `threshold_factor` de bloom.wgsl, vérifiée par `cargo test` seulement : le self-test
 // compare la finition avec le bloom à 0, pas la chaîne de mips elle-même.
 #[cfg_attr(not(test), allow(dead_code))]
+/// Le genou est borné par le seuil : sinon, sous le genou, un pixel presque noir prendrait un facteur énorme.
 pub fn threshold_factor(x: f32, threshold: f32, knee: f32) -> f32 {
+    let knee = knee.min(threshold);
     let soft = (x - threshold + knee).clamp(0.0, 2.0 * knee);
     let soft = soft * soft / (4.0 * knee + 1e-5);
     soft.max(x - threshold) / x.max(1e-5)
@@ -123,8 +155,15 @@ fn palette(t: f32) -> Rgb {
     )
 }
 
+/// Plafond de la scène HDR : sous le maximum du f16 (65504), pour qu'ACES ne reçoive jamais l'infini.
+pub const HDR_MAX: f32 = 60_000.0;
+
 /// Couleur HDR d'un point du carré de simulation. `d_at(dx, dy)` donne la densité de la cellule voisine.
 pub fn compose(look: &Look, center: Sample, d_at: impl Fn(i32, i32) -> f32) -> Rgb {
+    compose_unbounded(look, center, d_at).map(|v| v.min(HDR_MAX))
+}
+
+fn compose_unbounded(look: &Look, center: Sample, d_at: impl Fn(i32, i32) -> f32) -> Rgb {
     let w = look.trail_weight;
     match look.mode {
         BRIGHTFIELD => {
@@ -227,6 +266,55 @@ mod tests {
         let above = soft_threshold(t + k + 1e-4, t, k);
         assert!((below - above).abs() < 1e-3, "{below} {above}");
         assert!(soft_threshold(t, t, k) > 0.0);
+    }
+
+    #[test]
+    fn seuil_bas_ne_fait_pas_briller_les_pixels_sombres() {
+        // Seuil sous le genou : sans borne, un pixel presque noir ressortait à 0.125.
+        assert!(soft_threshold(1e-4, 0.2, 0.5) <= 1e-4);
+        assert!(soft_threshold(1e-3, 0.0, 0.5) <= 1e-3);
+        assert!((soft_threshold(3.0, 0.2, 0.5) - 2.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn scene_hdr_bornee_sous_le_maximum_du_f16() {
+        let huge = Sample {
+            a: 1.0,
+            b: 0.0,
+            trail: 1e9,
+        };
+        let c = compose(&look(FLUORESCENCE), huge, |_, _| 0.0);
+        assert!(c.iter().all(|v| *v <= HDR_MAX), "{c:?}");
+    }
+
+    #[test]
+    fn poids_des_filtres_de_bloom_sommes_a_un() {
+        let [center, corners, sides, inner] = DOWN13_WEIGHTS;
+        assert!((center + 4.0 * (corners + sides + inner) - 1.0).abs() < 1e-6);
+        let [c, s, k] = TENT_WEIGHTS;
+        assert!((c + 4.0 * (s + k) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tailles_de_la_chaine_de_bloom() {
+        assert_eq!(bloom_sizes(1920, 1013)[0], (960, 506));
+        assert_eq!(bloom_sizes(1920, 1013)[4], (60, 31));
+        assert_eq!(
+            bloom_sizes(2560, 1440),
+            [(1280, 720), (640, 360), (320, 180), (160, 90), (80, 45)]
+        );
+        assert_eq!(bloom_sizes(3, 1), [(1, 1); BLOOM_LEVELS]);
+        assert_eq!(bloom_sizes(0, 0), [(1, 1); BLOOM_LEVELS]);
+    }
+
+    #[test]
+    fn bloom_d_une_scene_uniforme() {
+        let b = bloom_of_uniform([1.0, 0.5, 0.0], 0.5, 0.25);
+        // facteur 0.5 au-dessus du coude, cumulé sur 5 niveaux
+        assert!(
+            (b[0] - 2.5).abs() < 1e-4 && (b[1] - 1.25).abs() < 1e-4 && b[2] == 0.0,
+            "{b:?}"
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@ fn tap(uv: vec2f, dx: f32, dy: f32) -> vec3f {
   return textureSampleLevel(src, samp, uv + vec2f(dx, dy) * info.zw, 0.0).rgb;
 }
 
+// Poids = DOWN13_WEIGHTS d'optics.rs (centre, coins, côtés, internes).
 fn down13(uv: vec2f) -> vec3f {
   let a = tap(uv, -2.0, -2.0); let b = tap(uv, 0.0, -2.0); let c = tap(uv, 2.0, -2.0);
   let d = tap(uv, -2.0, 0.0);  let e = tap(uv, 0.0, 0.0);  let f = tap(uv, 2.0, 0.0);
@@ -20,7 +21,7 @@ fn down13(uv: vec2f) -> vec3f {
 
 // = threshold_factor d'optics.rs
 fn threshold_factor(x: f32) -> f32 {
-  let knee = world.bloom_knee;
+  let knee = min(world.bloom_knee, world.bloom_threshold);
   var soft = clamp(x - world.bloom_threshold + knee, 0.0, 2.0 * knee);
   soft = soft * soft / (4.0 * knee + 1e-5);
   return max(soft, x - world.bloom_threshold) / max(x, 1e-5);
@@ -38,6 +39,7 @@ fn fs_down(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   return vec4f(down13(pos.xy / info.xy), 1.0);
 }
 
+// Poids = TENT_WEIGHTS d'optics.rs (centre 4, côtés 2, coins 1, sur 16).
 @fragment
 fn fs_up(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let uv = pos.xy / info.xy;

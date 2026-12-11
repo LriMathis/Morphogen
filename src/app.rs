@@ -115,7 +115,7 @@ impl State {
         let mut config = surface
             .get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
             .ok_or("surface incompatible avec l'adaptateur")?;
-        // Format 8 bits non sRGB : la palette est définie en valeurs d'affichage directes.
+        // Format 8 bits non sRGB : finish.wgsl encode lui-même le sRGB (courbe exacte).
         let caps = surface.get_capabilities(&gpu.adapter);
         let preferred = [
             wgpu::TextureFormat::Bgra8Unorm,
@@ -127,6 +127,13 @@ impl State {
             .or_else(|| caps.formats.iter().find(|f| !f.is_srgb()))
         {
             config.format = *format;
+        }
+        if config.format.is_srgb() {
+            eprintln!(
+                "Morphogen : seule une surface sRGB est disponible ({:?}) ; l'image sera encodée deux fois \
+                 et paraîtra délavée.",
+                config.format
+            );
         }
         config.present_mode = wgpu::PresentMode::Fifo;
         surface.configure(&gpu.device, &config);
@@ -533,5 +540,29 @@ fn mode_for_key(code: KeyCode) -> Option<u32> {
         KeyCode::Digit3 | KeyCode::Numpad3 => Some(optics::DARKFIELD),
         KeyCode::Digit4 | KeyCode::Numpad4 => Some(optics::FLUORESCENCE),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::post::optics;
+
+    #[test]
+    fn touches_1_a_4_vers_les_modes() {
+        assert_eq!(mode_for_key(KeyCode::Digit1), Some(optics::BRIGHTFIELD));
+        assert_eq!(mode_for_key(KeyCode::Digit2), Some(optics::PHASE));
+        assert_eq!(mode_for_key(KeyCode::Digit3), Some(optics::DARKFIELD));
+        assert_eq!(mode_for_key(KeyCode::Numpad4), Some(optics::FLUORESCENCE));
+        assert_eq!(mode_for_key(KeyCode::Digit5), None);
+        assert_eq!(mode_for_key(KeyCode::Space), None);
+    }
+
+    #[test]
+    fn taille_d_ecran_et_cadrage() {
+        let mut w = WorldParams::default();
+        set_screen(&mut w, 1600, 800);
+        assert_eq!([w.aspect_x, w.aspect_y], [2.0, 1.0]);
+        assert_eq!([w.screen_w, w.screen_h], [1600.0, 800.0]);
     }
 }

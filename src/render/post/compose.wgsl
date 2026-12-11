@@ -82,5 +82,5 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
       color = palette(clamp(b * 3.0, 0.0, 1.0)) + vec3f(1.0, 0.62, 0.22) * glow;
     }
   }
-  return vec4f(color, 1.0);
+  return vec4f(min(color, vec3f(60000.0)), 1.0); // = HDR_MAX d'optics.rs
 }

@@ -334,6 +334,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn le_mode_brut_l_emporte_et_le_masque_suit_les_cases() {
+        let mut s = Settings {
+            mode: optics::PHASE,
+            ..Settings::default()
+        };
+        assert_eq!(s.render_mode(), optics::PHASE);
+        s.raw = true;
+        assert_eq!(s.render_mode(), optics::RAW);
+        assert_eq!(s.fluo_mask(), optics::DAPI | optics::GFP | optics::RFP);
+        s.gfp = false;
+        assert_eq!(s.fluo_mask(), optics::DAPI | optics::RFP);
+        (s.dapi, s.rfp) = (false, false);
+        assert_eq!(s.fluo_mask(), 0);
+    }
+
+    #[test]
     fn reglages_par_defaut_egaux_aux_valeurs_de_jones() {
         let p = Settings::default().agent_params();
         for (got, want) in [
