@@ -4,7 +4,16 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-const QUERY_COUNT: u32 = 4; // début/fin du calcul, début/fin de l'affichage
+/// Début et fin de chaque passe mesurée, dans l'ordre de `Pass`.
+const QUERY_COUNT: u32 = 8;
+
+/// Passes mesurées. Seul le premier tick de la frame est horodaté : les temps sont par tick.
+#[derive(Clone, Copy)]
+pub enum Pass {
+    Medium = 0,
+    Agents = 1,
+    Trail = 2,
+}
 const READ_EVERY: u32 = 15;
 const IDLE: u8 = 0;
 const MAPPING: u8 = 1;
@@ -23,9 +32,12 @@ pub struct Profiler {
     copied: bool,
     state: Arc<AtomicU8>,
     pending_steps: u32,
+    pending_agents: bool,
+    /// Milieu, pour `compute_steps` sous-pas (un tick).
     pub compute_ms: f32,
-    /// Nombre de sous-pas de la frame mesurée par `compute_ms`.
     pub compute_steps: u32,
+    pub agents_ms: f32,
+    pub trail_ms: f32,
     pub display_ms: f32,
 }
 
@@ -58,19 +70,23 @@ impl Profiler {
             copied: false,
             state: Arc::new(AtomicU8::new(IDLE)),
             pending_steps: 0,
+            pending_agents: false,
             compute_ms: f32::NAN,
             compute_steps: 0,
+            agents_ms: f32::NAN,
+            trail_ms: f32::NAN,
             display_ms: f32::NAN,
         }
     }
 
-    pub fn compute_writes(&self) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+    pub fn compute_writes(&self, pass: Pass) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        let first = pass as u32 * 2;
         self.queries
             .as_ref()
             .map(|q| wgpu::ComputePassTimestampWrites {
                 query_set: &q.set,
-                beginning_of_pass_write_index: Some(0),
-                end_of_pass_write_index: Some(1),
+                beginning_of_pass_write_index: Some(first),
+                end_of_pass_write_index: Some(first + 1),
             })
     }
 
@@ -79,14 +95,16 @@ impl Profiler {
             .as_ref()
             .map(|q| wgpu::RenderPassTimestampWrites {
                 query_set: &q.set,
-                beginning_of_pass_write_index: Some(2),
-                end_of_pass_write_index: Some(3),
+                beginning_of_pass_write_index: Some(6),
+                end_of_pass_write_index: Some(7),
             })
     }
 
     /// Après les passes, avant `finish()` : copie les horodatages si le tampon de lecture est libre.
-    /// Seules les frames qui calculent (`steps > 0`) sont échantillonnées, pour que la mesure ait un sens.
-    pub fn resolve(&mut self, encoder: &mut wgpu::CommandEncoder, steps: u32) {
+    /// Seules les frames qui calculent (`steps` : sous-pas du tick mesuré, > 0) sont échantillonnées.
+    /// `agents` : vrai si les passes agents et traces ont été horodatées ; sinon leurs temps valent NaN
+    /// (une requête non écrite dans la frame ne contient rien de fiable).
+    pub fn resolve(&mut self, encoder: &mut wgpu::CommandEncoder, steps: u32, agents: bool) {
         self.frame = self.frame.wrapping_add(1);
         let Some(q) = &self.queries else { return };
         let due = self.frame >= READ_EVERY;
@@ -95,6 +113,7 @@ impl Profiler {
         }
         self.frame = 0;
         self.pending_steps = steps;
+        self.pending_agents = agents;
         encoder.resolve_query_set(&q.set, 0..QUERY_COUNT, &q.resolve, 0);
         encoder.copy_buffer_to_buffer(&q.resolve, 0, &q.read, 0, u64::from(QUERY_COUNT) * 8);
         self.copied = true;
@@ -127,7 +146,16 @@ impl Profiler {
                 };
                 self.compute_ms = ms(t[0], t[1]);
                 self.compute_steps = self.pending_steps;
-                self.display_ms = ms(t[2], t[3]);
+                let agents = |begin, end| {
+                    if self.pending_agents {
+                        ms(begin, end)
+                    } else {
+                        f32::NAN
+                    }
+                };
+                self.agents_ms = agents(t[2], t[3]);
+                self.trail_ms = agents(t[4], t[5]);
+                self.display_ms = ms(t[6], t[7]);
             }
             q.read.unmap();
             self.state.store(IDLE, Ordering::Release);

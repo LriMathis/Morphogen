@@ -10,16 +10,22 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::gpu::context::{Gpu, create_instance};
-use crate::gpu::profiler::Profiler;
+use crate::gpu::profiler::{Pass, Profiler};
 use crate::render::display::Display;
 use crate::sim::clock::FixedClock;
 use crate::sim::medium::gpu::{InitMode, Medium};
 use crate::sim::medium::gray_scott::Params;
 use crate::sim::medium::presets::{DA, DB};
-use crate::ui::brush::Brush;
+use crate::sim::microbes::agents::{Agents, Trail};
+use crate::sim::world::{BrushMode, World, WorldParams};
+use crate::ui::brush::{Brush, contain_aspect};
 use crate::ui::panel::{self, Settings, Stats};
 
 const SIM_SIZE: u32 = 1024;
+/// Population fixe de Physarum (étape 2 : 1 M d'agents).
+const AGENT_COUNT: u32 = 1 << 20;
+/// Agents replacés par frame sous le pinceau d'ensemencement.
+const SEED_PER_FRAME: u32 = 2048;
 const STATS_EVERY: u32 = 15;
 
 pub fn run() -> Result<(), String> {
@@ -65,7 +71,10 @@ struct State {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     gpu: Gpu,
+    world: World,
+    trail: Trail,
     medium: Medium,
+    agents: Agents,
     display: Display,
     profiler: Profiler,
     egui_ctx: egui::Context,
@@ -76,6 +85,7 @@ struct State {
     stats: Stats,
     brush: Brush,
     seed: u32,
+    seed_offset: u32,
     last: Instant,
     frames: u32,
     frame_accum_ms: f64,
@@ -122,11 +132,18 @@ impl State {
         surface.configure(&gpu.device, &config);
 
         let settings = Settings::default();
-        let mut medium = Medium::new(&gpu.device, SIM_SIZE);
-        medium.set_params(&params_of(&settings));
-        medium.reset(InitMode::RandomSeeds, 1);
-        let display = Display::new(&gpu.device, config.format, &medium);
-        display.resize(&gpu.queue, config.width, config.height);
+        let mut world = World::new(&gpu.device);
+        {
+            let w = world.edit();
+            apply_settings(w, &settings);
+            w.init_mode = InitMode::RandomSeeds as u32;
+            w.seed = 1;
+            [w.aspect_x, w.aspect_y] = contain_aspect(config.width, config.height);
+        }
+        let trail = Trail::new(&gpu.device, SIM_SIZE);
+        let medium = Medium::new(&gpu.device, SIM_SIZE, &world, &trail.map);
+        let agents = Agents::new(&gpu.device, &mut world, &medium, &trail, AGENT_COUNT);
+        let display = Display::new(&gpu.device, config.format, &world, &medium, &trail.map);
         let profiler = Profiler::new(&gpu.device, &gpu.queue, gpu.timestamps);
 
         let egui_ctx = egui::Context::default();
@@ -146,6 +163,8 @@ impl State {
             frame_ms: f32::NAN,
             gpu_medium_ms: f32::NAN,
             gpu_medium_steps: 0,
+            gpu_agents_ms: f32::NAN,
+            gpu_trail_ms: f32::NAN,
             gpu_display_ms: f32::NAN,
         };
         println!("Morphogen : {}", stats.adapter);
@@ -156,7 +175,10 @@ impl State {
             surface,
             config,
             gpu,
+            world,
+            trail,
             medium,
+            agents,
             display,
             profiler,
             egui_ctx,
@@ -167,6 +189,7 @@ impl State {
             stats,
             brush: Brush::default(),
             seed: 2,
+            seed_offset: 0,
             last: Instant::now(),
             frames: 0,
             frame_accum_ms: 0.0,
@@ -187,8 +210,8 @@ impl State {
                     self.config.width = size.width;
                     self.config.height = size.height;
                     self.surface.configure(&self.gpu.device, &self.config);
-                    self.display
-                        .resize(&self.gpu.queue, size.width, size.height);
+                    let w = self.world.edit();
+                    [w.aspect_x, w.aspect_y] = contain_aspect(size.width, size.height);
                     self.window.request_redraw();
                 }
             }
@@ -258,34 +281,57 @@ impl State {
         // Panneau d'abord : ses actions s'appliquent à ce frame.
         let raw_input = self.egui_state.take_egui_input(&self.window);
         let mut actions = panel::Actions::default();
-        let output = self.egui_ctx.run_ui(raw_input, |ui| {
+        let mut output = self.egui_ctx.run_ui(raw_input, |ui| {
             actions = panel::show(ui.ctx(), &mut self.settings, &self.stats);
         });
         self.egui_state
             .handle_platform_output(&self.window, output.platform_output);
-        if actions.params_changed {
-            self.medium.set_params(&params_of(&self.settings));
-            self.brush.changed = true; // le rayon du pinceau passe par les mêmes uniforms
+        if actions.params_changed || actions.world_changed {
+            apply_settings(self.world.edit(), &self.settings);
         }
-        if actions.reset {
-            self.medium.reset(InitMode::RandomSeeds, self.seed);
+        if actions.reset || actions.agents_reset {
+            let w = self.world.edit();
+            w.init_mode = InitMode::RandomSeeds as u32;
+            w.seed = self.seed;
             self.seed = self.seed.wrapping_add(1);
+            if actions.reset {
+                self.medium.reset();
+            }
+            if actions.agents_reset {
+                self.agents.reset();
+            }
         }
         if actions.step {
             self.settings.paused = true;
             self.clock.request_step();
         }
         if self.brush.changed {
-            self.medium.set_brush(
-                self.brush.x,
-                self.brush.y,
-                self.settings.brush_radius,
-                self.brush.active,
-            );
+            let w = self.world.edit();
+            w.brush_x = self.brush.x;
+            w.brush_y = self.brush.y;
+            w.brush_active = u32::from(self.brush.active);
             self.brush.changed = false;
         }
         self.clock.paused = self.settings.paused;
         let ticks = self.clock.advance(elapsed_ms);
+        // Ensemencement : les SEED_PER_FRAME agents suivants du tampon circulaire vont sous le pinceau.
+        // Seulement si la simulation avance (en pause, le tampon n'avance pas) et si le pinceau est dans
+        // le carré : hors du carré, le repli torique ensemencerait de l'autre côté de la carte.
+        let inside = (0.0..SIM_SIZE as f32).contains(&self.brush.x)
+            && (0.0..SIM_SIZE as f32).contains(&self.brush.y);
+        let seeding = ticks > 0
+            && inside
+            && self.brush.active
+            && self.settings.agents_on
+            && self.settings.brush_mode == BrushMode::Agents;
+        if seeding {
+            let w = self.world.edit();
+            w.seed_count = SEED_PER_FRAME;
+            w.seed_offset = self.seed_offset;
+            self.seed_offset = (self.seed_offset + SEED_PER_FRAME) % AGENT_COUNT;
+        } else if self.world.params().seed_count != 0 {
+            self.world.edit().seed_count = 0;
+        }
 
         // Textures d'egui appliquées avant l'image : si l'acquisition échoue, l'atlas de polices
         // ne doit pas être perdu (une mise à jour partielle sans allocation fait paniquer egui-wgpu).
@@ -298,6 +344,8 @@ impl State {
         for id in &output.textures_delta.free {
             self.egui_renderer.free_texture(id);
         }
+        // Mises à jour appliquées : à vider, sinon egui signale en debug des deltas perdus (panic).
+        output.textures_delta.clear();
 
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
@@ -330,14 +378,37 @@ impl State {
             pixels_per_point: output.pixels_per_point,
         };
 
-        let steps = ticks * self.settings.substeps;
+        // Uniform écrit une seule fois, avant l'encodage de toutes les passes de la frame.
+        self.world.upload(&self.gpu.queue);
+        let substeps = if ticks > 0 { self.settings.substeps } else { 0 };
+        // Agents arrêtés : les traces continuent de décroître (sinon elles resteraient figées à l'écran
+        // et continueraient de nourrir B).
+        let agents_on = ticks > 0 && self.settings.agents_on;
+        let trail_on = ticks > 0;
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        self.medium.encode(
-            &self.gpu.queue,
-            &mut encoder,
-            steps,
-            self.profiler.compute_writes(),
-        );
+        // Par tick : agents, traces, puis milieu. Seul le premier tick est horodaté.
+        for tick in 0..ticks.max(1) {
+            let ts = |pass| {
+                if tick == 0 {
+                    self.profiler.compute_writes(pass)
+                } else {
+                    None
+                }
+            };
+            if agents_on {
+                self.agents.encode_update(
+                    &mut encoder,
+                    &self.trail,
+                    self.medium.current,
+                    ts(Pass::Agents),
+                );
+            }
+            if trail_on {
+                self.agents
+                    .encode_trail(&mut encoder, self.medium.current, ts(Pass::Trail));
+            }
+            self.medium.encode(&mut encoder, substeps, ts(Pass::Medium));
+        }
         self.display.encode(
             &mut encoder,
             &target,
@@ -369,7 +440,7 @@ impl State {
                 .forget_lifetime();
             self.egui_renderer.render(&mut pass, &paint_jobs, &screen);
         }
-        self.profiler.resolve(&mut encoder, steps);
+        self.profiler.resolve(&mut encoder, substeps, agents_on);
         // Un seul submit par frame (les tampons d'egui passent dans le même appel).
         self.gpu.queue.submit(
             egui_commands
@@ -386,6 +457,8 @@ impl State {
             self.stats.frame_ms = (self.frame_accum_ms / f64::from(self.frames)) as f32;
             self.stats.gpu_medium_ms = self.profiler.compute_ms;
             self.stats.gpu_medium_steps = self.profiler.compute_steps;
+            self.stats.gpu_agents_ms = self.profiler.agents_ms;
+            self.stats.gpu_trail_ms = self.profiler.trail_ms;
             self.stats.gpu_display_ms = self.profiler.display_ms;
             self.frames = 0;
             self.frame_accum_ms = 0.0;
@@ -394,12 +467,19 @@ impl State {
     }
 }
 
-fn params_of(s: &Settings) -> Params {
-    Params {
+/// Recopie les réglages du panneau dans l'uniform (milieu, Physarum, pinceau, affichage).
+fn apply_settings(w: &mut WorldParams, s: &Settings) {
+    w.set_medium(&Params {
         f: s.f,
         k: s.k,
         da: DA,
         db: DB,
         dt: 1.0,
-    }
+    });
+    w.set_agents(&s.agent_params());
+    w.coupling = s.coupling;
+    w.trail_feed = s.trail_feed;
+    w.trail_gain = s.trail_gain;
+    w.brush_mode = s.brush_mode as u32;
+    w.brush_radius = s.brush_radius;
 }

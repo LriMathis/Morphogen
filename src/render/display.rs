@@ -1,20 +1,23 @@
-//! Rendu du milieu vers la fenêtre. Un bind group par texture d'état, créés une seule fois.
+//! Rendu du milieu et des traces vers la fenêtre. Un bind group par texture d'état, créés une seule fois.
+//! Le cadrage (`aspect_x`, `aspect_y`) et le gain des traces passent par l'uniform `World`.
 
 use crate::sim::medium::gpu::Medium;
-use crate::ui::brush::contain_aspect;
+use crate::sim::world::{World, shader_module};
 
 pub struct Display {
     pipeline: wgpu::RenderPipeline,
-    view_buffer: wgpu::Buffer,
     bind_groups: [wgpu::BindGroup; 2],
 }
 
 impl Display {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, medium: &Medium) -> Self {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("display"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("display.wgsl").into()),
-        });
+    pub fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        world: &World,
+        medium: &Medium,
+        trail: &wgpu::Buffer,
+    ) -> Self {
+        let module = shader_module(device, "display", include_str!("display.wgsl"));
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("display"),
             layout: None,
@@ -36,12 +39,6 @@ impl Display {
             multiview_mask: None,
             cache: None,
         });
-        let view_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("display-view"),
-            size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("display"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -59,15 +56,19 @@ impl Display {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
+                        resource: world.buffer().as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&sampler),
+                        resource: wgpu::BindingResource::TextureView(&view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: view_buffer.as_entire_binding(),
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: trail.as_entire_binding(),
                     },
                 ],
             })
@@ -75,19 +76,8 @@ impl Display {
         let bind_groups = [make_group(0), make_group(1)];
         Self {
             pipeline,
-            view_buffer,
             bind_groups,
         }
-    }
-
-    /// À appeler quand la taille de la fenêtre change.
-    pub fn resize(&self, queue: &wgpu::Queue, width: u32, height: u32) {
-        let [ax, ay] = contain_aspect(width, height);
-        queue.write_buffer(
-            &self.view_buffer,
-            0,
-            bytemuck::cast_slice(&[ax, ay, 0.0, 0.0]),
-        );
     }
 
     pub fn encode(

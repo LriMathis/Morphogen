@@ -1,0 +1,195 @@
+//! Aide des réglages : libellé du panneau et explication, affichée en infobulle et dans la fenêtre « Aide ».
+
+pub struct Help {
+    /// Libellé exact du contrôle dans le panneau.
+    pub label: &'static str,
+    pub text: &'static str,
+}
+
+// Milieu : Gray-Scott, A' = Da∇²A − AB² + f(1−A), B' = Db∇²B + AB² − (k+f)B.
+pub const PRESET: Help = Help {
+    label: "preset",
+    text: "Couple (f, k) de référence, puis réinitialisation du milieu. Mitose (0.0367, 0.0649) : des taches \
+           grossissent puis se divisent en deux. Corail (0.0545, 0.062) : des bandes poussent en labyrinthe. \
+           Solitons (0.030, 0.062) : des taches isolées restent stables.",
+};
+pub const F: Help = Help {
+    label: "f",
+    text: "Alimentation : vitesse à laquelle le milieu reçoit du morphogène A (terme f(1−A)) et perd du B. \
+           Plus haut : plus de matière, motifs pleins en bandes ou labyrinthes. Plus bas : les motifs se \
+           raréfient puis meurent. Les motifs n'existent que dans une bande étroite : 0.001 suffit à en changer.",
+};
+pub const K: Help = Help {
+    label: "k",
+    text: "Élimination : vitesse à laquelle B disparaît (terme −(k+f)B). Plus haut : les taches rétrécissent \
+           puis s'éteignent. Plus bas : B envahit la boîte. Avec f, c'est k qui choisit le motif.",
+};
+pub const SUBSTEPS: Help = Help {
+    label: "sous-pas / frame",
+    text: "Nombre de pas de Gray-Scott par tick (60 ticks par seconde) : règle la vitesse d'évolution du milieu, \
+           pas le motif. Le coût GPU est proportionnel, environ 0.17 ms par sous-pas sur la RTX 4070.",
+};
+pub const BRUSH_RADIUS: Help = Help {
+    label: "rayon du pinceau",
+    text: "Rayon du pinceau en cellules de la grille de 1024 x 1024, pour le dépôt de morphogène comme pour \
+           l'ensemencement d'agents.",
+};
+
+// Physarum (Jones 2010) : chaque agent sent la phéromone devant lui avec trois capteurs, tourne vers le plus
+// fort, avance et dépose de la phéromone ; les traces se diffusent et s'estompent.
+pub const AGENTS_ON: Help = Help {
+    label: "agents actifs",
+    text: "Met en marche ou arrête les 1 048 576 agents. Arrêtés, ils ne bougent plus, mais leurs traces \
+           continuent de diffuser et de s'estomper.",
+};
+pub const BRUSH_MODE: Help = Help {
+    label: "pinceau",
+    text: "Effet du clic gauche. Morphogène B : dépose une tache (A = 0.5, B = 0.25) qui amorce un motif. \
+           Ensemencer : replace 2048 agents par frame, pris à tour de rôle, au hasard dans le disque du pinceau.",
+};
+pub const SENSOR_ANGLE: Help = Help {
+    label: "angle des capteurs (°)",
+    text: "Écart entre le capteur central et les deux capteurs latéraux (référence : 22.5°). Petit : les agents \
+           voient étroit, filaments droits et longs. Grand : ils réagissent sur les côtés, motifs plus fins et \
+           plus tortueux.",
+};
+pub const SENSOR_DIST: Help = Help {
+    label: "distance des capteurs",
+    text: "Portée de la perception, en cellules (référence : 9). Elle fixe l'échelle du réseau : plus loin, \
+           les mailles sont plus larges et les filaments plus espacés.",
+};
+pub const TURN: Help = Help {
+    label: "rotation (°)",
+    text: "Angle tourné à chaque décision (référence : 45°). Son rapport à l'angle des capteurs donne la forme : \
+           rotation plus grande que l'angle des capteurs, le réseau se resserre en filaments nets ; plus petite, \
+           il devient diffus et ondulant.",
+};
+pub const STEP: Help = Help {
+    label: "pas",
+    text: "Distance parcourue par tick, en cellules (référence : 1). Plus grand : le réseau se forme plus vite \
+           mais devient plus grossier.",
+};
+pub const DEPOSIT: Help = Help {
+    label: "dépôt",
+    text: "Phéromone ajoutée par chaque agent à sa cellule à chaque tick (référence : 5, maximum 20). Plus haut : \
+           les chemins empruntés se renforcent vite et le réseau se stabilise.",
+};
+pub const DECAY: Help = Help {
+    label: "décroissance",
+    text: "Part des traces perdue à chaque tick, après le flou 3x3 (référence : 0.1). Haute : traces courtes, \
+           réseau fin et mouvant. Basse : traces persistantes, réseau épais et figé.",
+};
+pub const COUPLING: Help = Help {
+    label: "attrait du morphogène B",
+    text: "Poids du morphogène B dans ce que sentent les agents : champ perçu = traces + attrait x B. À 0, \
+           Physarum ignore le milieu. Les traces valent souvent 10 à 100 et B au plus 0.4 : vers 50 à 200, \
+           les agents suivent les motifs de Gray-Scott.",
+};
+pub const TRAIL_FEED: Help = Help {
+    label: "traces vers B",
+    text: "Couplage inverse : à chaque sous-pas, B reçoit traces x cette valeur. Les filaments fabriquent alors \
+           du morphogène et dessinent des motifs dans le milieu. Au-delà d'environ 0.0005, B envahit tout.",
+};
+pub const TRAIL_GAIN: Help = Help {
+    label: "intensité des traces",
+    text: "Affichage seulement, sans effet sur la simulation : luminosité de la lueur orange, \
+           1 − exp(−intensité x traces). Augmenter pour voir les traces faibles.",
+};
+pub const AGENTS_RESET: Help = Help {
+    label: "replacer les agents",
+    text: "Replace tous les agents dans un disque central de rayon 256, orientés vers l'extérieur, et efface \
+           les traces. Le réseau repousse depuis le centre.",
+};
+
+/// Sections de la fenêtre d'aide, dans l'ordre du panneau.
+pub const SECTIONS: &[(&str, &[Help])] = &[
+    (
+        "Milieu (Gray-Scott)",
+        &[PRESET, F, K, SUBSTEPS, BRUSH_RADIUS],
+    ),
+    (
+        "Physarum",
+        &[
+            AGENTS_ON,
+            BRUSH_MODE,
+            SENSOR_ANGLE,
+            SENSOR_DIST,
+            TURN,
+            STEP,
+            DEPOSIT,
+            DECAY,
+            COUPLING,
+            TRAIL_FEED,
+            TRAIL_GAIN,
+            AGENTS_RESET,
+        ],
+    ),
+];
+
+/// Fenêtre d'aide, ouverte par le bouton « aide » du panneau.
+pub fn show(ctx: &egui::Context, open: &mut bool) {
+    egui::Window::new("Aide des réglages")
+        .open(open)
+        .default_width(460.0)
+        .default_pos([340.0, 12.0])
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for (title, items) in SECTIONS {
+                    ui.heading(*title);
+                    for h in *items {
+                        ui.label(egui::RichText::new(h.label).strong());
+                        ui.label(h.text);
+                        ui.add_space(4.0);
+                    }
+                    ui.separator();
+                }
+            });
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chaque_reglage_du_panneau_a_une_aide() {
+        let labels: Vec<&str> = SECTIONS
+            .iter()
+            .flat_map(|(_, items)| items.iter().map(|h| h.label))
+            .collect();
+        for expected in [
+            "preset",
+            "f",
+            "k",
+            "sous-pas / frame",
+            "rayon du pinceau",
+            "agents actifs",
+            "pinceau",
+            "angle des capteurs (°)",
+            "distance des capteurs",
+            "rotation (°)",
+            "pas",
+            "dépôt",
+            "décroissance",
+            "attrait du morphogène B",
+            "traces vers B",
+            "intensité des traces",
+            "replacer les agents",
+        ] {
+            assert!(labels.contains(&expected), "aide manquante : {expected}");
+        }
+    }
+
+    #[test]
+    fn libelles_uniques_et_textes_rediges() {
+        let items: Vec<&Help> = SECTIONS.iter().flat_map(|(_, i)| i.iter()).collect();
+        for (i, a) in items.iter().enumerate() {
+            assert!(a.text.len() > 40 && a.text.ends_with('.'), "{}", a.label);
+            assert!(
+                items[i + 1..].iter().all(|b| b.label != a.label),
+                "{}",
+                a.label
+            );
+        }
+    }
+}

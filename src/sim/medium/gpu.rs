@@ -1,7 +1,8 @@
 //! Milieu de Gray-Scott sur GPU : deux textures Rgba16Float en ping-pong.
 //! `bind_groups[i]` lit `textures[i]` et écrit `textures[1 - i]` ; tout est créé une seule fois.
+//! Paramètres lus dans l'uniform `World` ; les traces de Physarum peuvent nourrir B (`trail_feed`).
 
-use super::gray_scott::Params;
+use crate::sim::world::{World, shader_module, world_layout_entry};
 
 const WORKGROUP: u32 = 8;
 /// Format de l'état affiché : demi-précision, filtrable (règle 6 du CLAUDE.md).
@@ -15,45 +16,31 @@ pub enum InitMode {
     RandomSeeds = 1,
 }
 
-/// Miroir de `struct Params` dans medium.wgsl (12 f32).
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct GpuParams {
-    f: f32,
-    k: f32,
-    da: f32,
-    db: f32,
-    dt: f32,
-    brush_radius: f32,
-    brush_x: f32,
-    brush_y: f32,
-    brush_active: f32,
-    seed: f32,
-    init_mode: f32,
-    _pad: f32,
-}
-
 pub struct Medium {
     pub textures: [wgpu::Texture; 2],
     /// Indice de la texture qui contient l'état le plus récent.
     pub current: usize,
-    params: GpuParams,
-    param_buffer: wgpu::Buffer,
     bind_groups: [wgpu::BindGroup; 2],
     step_pipeline: wgpu::ComputePipeline,
     init_pipeline: wgpu::ComputePipeline,
     groups: u32,
-    dirty: bool,
     pending_init: bool,
 }
 
 impl Medium {
-    pub fn new(device: &wgpu::Device, size: u32) -> Self {
-        Self::with_format(device, size, STATE_FORMAT)
+    /// `trail` : carte des traces (f32, `size` x `size`), lue si `trail_feed` est non nul.
+    pub fn new(device: &wgpu::Device, size: u32, world: &World, trail: &wgpu::Buffer) -> Self {
+        Self::with_format(device, size, STATE_FORMAT, world, trail)
     }
 
     /// `Rgba32Float` sert au self-test de parité exacte ; il n'est pas filtrable, donc pas affichable tel quel.
-    pub fn with_format(device: &wgpu::Device, size: u32, format: wgpu::TextureFormat) -> Self {
+    pub fn with_format(
+        device: &wgpu::Device,
+        size: u32,
+        format: wgpu::TextureFormat,
+        world: &World,
+        trail: &wgpu::Buffer,
+    ) -> Self {
         let source = match format {
             wgpu::TextureFormat::Rgba16Float => include_str!("medium.wgsl").to_string(),
             wgpu::TextureFormat::Rgba32Float => {
@@ -61,23 +48,11 @@ impl Medium {
             }
             other => panic!("format d'état non pris en charge : {other:?}"),
         };
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("medium"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
+        let module = shader_module(device, "medium", &source);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("medium"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                world_layout_entry(wgpu::ShaderStages::COMPUTE),
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -95,6 +70,16 @@ impl Medium {
                         access: wgpu::StorageTextureAccess::WriteOnly,
                         format,
                         view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
                     count: None,
                 },
@@ -137,12 +122,6 @@ impl Medium {
             })
         };
         let textures = [make_texture(), make_texture()];
-        let param_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("medium-params"),
-            size: std::mem::size_of::<GpuParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let views = [
             textures[0].create_view(&Default::default()),
             textures[1].create_view(&Default::default()),
@@ -154,7 +133,7 @@ impl Medium {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: param_buffer.as_entire_binding(),
+                        resource: world.buffer().as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -164,6 +143,10 @@ impl Medium {
                         binding: 2,
                         resource: wgpu::BindingResource::TextureView(&views[1 - read]),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: trail.as_entire_binding(),
+                    },
                 ],
             })
         };
@@ -172,41 +155,16 @@ impl Medium {
         Self {
             textures,
             current: 0,
-            params: GpuParams {
-                init_mode: InitMode::RandomSeeds as u32 as f32,
-                ..bytemuck::Zeroable::zeroed()
-            },
-            param_buffer,
             bind_groups,
             step_pipeline,
             init_pipeline,
             groups: size.div_ceil(WORKGROUP),
-            dirty: true,
             pending_init: true,
         }
     }
 
-    pub fn set_params(&mut self, p: &Params) {
-        self.params.f = p.f;
-        self.params.k = p.k;
-        self.params.da = p.da;
-        self.params.db = p.db;
-        self.params.dt = p.dt;
-        self.dirty = true;
-    }
-
-    pub fn set_brush(&mut self, x: f32, y: f32, radius: f32, active: bool) {
-        self.params.brush_x = x;
-        self.params.brush_y = y;
-        self.params.brush_radius = radius;
-        self.params.brush_active = if active { 1.0 } else { 0.0 };
-        self.dirty = true;
-    }
-
-    pub fn reset(&mut self, mode: InitMode, seed: u32) {
-        self.params.init_mode = mode as u32 as f32;
-        self.params.seed = seed as f32;
-        self.dirty = true;
+    /// Réinitialise l'état au prochain `encode`, selon `init_mode` et `seed` de l'uniform.
+    pub fn reset(&mut self) {
         self.pending_init = true;
     }
 
@@ -217,15 +175,10 @@ impl Medium {
     /// Enregistre la réinitialisation éventuelle puis `steps` pas, dans une seule passe de calcul.
     pub fn encode(
         &mut self,
-        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         steps: u32,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
-        if self.dirty {
-            queue.write_buffer(&self.param_buffer, 0, bytemuck::bytes_of(&self.params));
-            self.dirty = false;
-        }
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("medium"),
             timestamp_writes,
