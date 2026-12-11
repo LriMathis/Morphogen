@@ -279,3 +279,6 @@ Automates cellulaires neuronaux (Growing NCA) ; Lenia ; monde 3D en tranches.
 - 11/12 : le canal G du milieu porte la toxine (l'oxygène n'est pas modélisé au MVP) ; R est le nutriment, qui module le feed local (origine : plan de l'étape 4).
 - 11/12 : un preset enregistre la graine et les réglages, pas les traits de pinceau : il rejoue l'expérience à l'identique jusqu'au premier trait ; le self-test le vérifie au bit près (origine : plan de l'étape 4).
 - 11/12 : les extensions hors MVP deviennent les étapes 5 à 8, enchaînées une PR à la fois (origine : demande de l'utilisateur après le MVP).
+- 11/12 : bactéries en population variable : liste libre en pile (les morts empilent pendant la mise à jour, les naissances dépilent dans une passe distincte, donc sans course) et dispatch indirect sur le plus haut emplacement utilisé ; rendu par une carte de couleur par cellule plutôt que des points instanciés (origine : plan de l'étape 5).
+- 11/12 : seul l'excédent de nutriment au-dessus de 1 nourrit les bactéries, et R revient vers 1 dix fois plus lentement : sans cela la boîte entière était de la nourriture et les bactéries la remplissaient uniformément (origine : premier rendu réel de l'étape 5).
+- 11/12 : la répulsion entre bactéries est reportée à l'étape 6, avec la grille spatiale qu'elle partage avec les tissus (origine : plan de l'étape 5).
