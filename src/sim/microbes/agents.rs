@@ -66,13 +66,16 @@ fn storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 }
 
 impl Agents {
+    /// Écrit aussi `agent_count` dans l'uniform : la borne du shader et le nombre de workgroups
+    /// viennent ainsi de la même valeur.
     pub fn new(
         device: &wgpu::Device,
-        world: &World,
+        world: &mut World,
         medium: &Medium,
         trail: &Trail,
         count: u32,
     ) -> Self {
+        world.edit().agent_count = count;
         let module = shader_module(device, "agents", include_str!("agents.wgsl"));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("agents"),

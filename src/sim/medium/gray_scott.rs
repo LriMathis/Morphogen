@@ -45,6 +45,13 @@ pub fn step(
     }
 }
 
+/// Couplage inverse : les traces de Physarum nourrissent B après le pas (même ordre que medium.wgsl).
+pub fn feed_trail(out_b: &mut [f32], trail: &[f32], dt: f32, feed: f32) {
+    for (b, t) in out_b.iter_mut().zip(trail) {
+        *b += dt * feed * t;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,6 +76,19 @@ mod tests {
 
     fn close(x: f32, y: f32) -> bool {
         (x - y).abs() < 1e-6
+    }
+
+    #[test]
+    fn apport_des_traces_a_b() {
+        let mut b = vec![0.1, 0.2, 0.3];
+        feed_trail(&mut b, &[0.0, 10.0, 100.0], 1.0, 0.001);
+        assert!(
+            close(b[0], 0.1) && close(b[1], 0.21) && close(b[2], 0.4),
+            "{b:?}"
+        );
+        let mut c = vec![0.5; 3];
+        feed_trail(&mut c, &[7.0; 3], 1.0, 0.0);
+        assert_eq!(c, vec![0.5; 3]); // sans apport, B est inchangé à l'identique
     }
 
     #[test]

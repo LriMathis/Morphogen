@@ -1,9 +1,11 @@
-//! Référence CPU de Physarum (Jones 2010). `agents.wgsl` et `trail.wgsl` reproduisent exactement ces calculs.
+//! Référence CPU de Physarum (Jones 2010). `agents.wgsl` reproduit exactement ces calculs.
 //! Monde torique de `size` x `size` cellules ; un agent a une position continue et un angle (radians).
 //! Convention : la direction est (cos a, sin a) ; « gauche » = angle + angle de capteur.
 
 /// Facteur de la virgule fixe du dépôt : `atomicAdd` sur u32 rend la somme indépendante de l'ordre.
-pub const FIXED_SCALE: f32 = 65536.0;
+/// 2^12 : précision de 2.4e-4, et une cellule reçoit plus de 50 000 agents par tick au dépôt maximal
+/// sans déborder (avec 2^16, 3 277 agents suffisaient à faire repasser la cellule près de zéro).
+pub const FIXED_SCALE: f32 = 4096.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentParams {
@@ -20,6 +22,9 @@ pub struct AgentParams {
     /// Fraction de traces perdue par pas.
     pub decay: f32,
 }
+
+/// Dépôt maximal réglable dans le panneau.
+pub const MAX_DEPOSIT: f32 = 20.0;
 
 /// Valeurs de référence de Jones (2010).
 pub const JONES: AgentParams = AgentParams {
@@ -113,7 +118,7 @@ pub fn diffuse_decay(
 ) {
     for y in 0..h {
         for x in 0..w {
-            // Même ordre de sommation que trail.wgsl : ligne du dessus, puis la sienne, puis celle du dessous.
+            // Même ordre de sommation que `trail_blur` (agents.wgsl) : ligne du dessus, puis la sienne, puis celle du dessous.
             let mut sum = 0.0;
             for dy in [h - 1, 0, 1] {
                 let row = ((y + dy) % h) * w;
@@ -248,6 +253,15 @@ mod tests {
         let backward = deposits.iter().rev().fold(0u32, |s, d| s.wrapping_add(*d));
         assert_eq!(forward, backward);
         assert_eq!(from_fixed(forward), from_fixed(to_fixed(9.2)));
+    }
+
+    /// Agents qu'une même cellule doit pouvoir recevoir en un tick, au dépôt maximal, sans déborder le u32.
+    const MIN_AGENTS_PER_CELL: u64 = 50_000;
+
+    #[test]
+    fn le_depot_d_une_cellule_ne_deborde_pas() {
+        let worst = u64::from(to_fixed(MAX_DEPOSIT)) * MIN_AGENTS_PER_CELL;
+        assert!(worst <= u64::from(u32::MAX), "{worst}");
     }
 
     #[test]

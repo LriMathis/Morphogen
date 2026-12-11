@@ -26,7 +26,7 @@ struct World {
   agent_count: u32,
   seed_offset: u32,
   seed_count: u32,
-  agents_on: u32,
+  _pad_agents: u32,
   // affichage
   aspect_x: f32,
   aspect_y: f32,

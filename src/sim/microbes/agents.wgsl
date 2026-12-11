@@ -10,7 +10,7 @@
 @group(0) @binding(7) var<storage, read_write> trail_tmp: array<f32>;
 
 const TAU: f32 = 6.28318530717958647;
-const FIXED_SCALE: f32 = 65536.0; // = FIXED_SCALE de physarum.rs
+const FIXED_SCALE: f32 = 4096.0; // = FIXED_SCALE de physarum.rs
 
 fn wrapf(v: f32, size: f32) -> f32 {
   let r = v - size * floor(v / size);

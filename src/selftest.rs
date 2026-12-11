@@ -10,7 +10,7 @@
 
 use crate::gpu::context::{Gpu, create_instance};
 use crate::sim::medium::gpu::{InitMode, Medium};
-use crate::sim::medium::gray_scott::step;
+use crate::sim::medium::gray_scott::{feed_trail, step};
 use crate::sim::medium::patterns::{
     MIN_ALIVE_B, SELF_TEST_SIZE, SELF_TEST_STEPS, self_test_params, self_test_pattern,
 };
@@ -24,6 +24,9 @@ use crate::sim::world::World;
 pub const TOLERANCE_F32: f32 = 1e-4;
 /// Un pas en f16 : l'arrondi donne environ 4e-4.
 pub const TOLERANCE_F16: f32 = 1e-3;
+/// Couplage inverse vérifié sur des traces non nulles.
+pub const FEED_STEPS: usize = 50;
+pub const TEST_FEED: f32 = 0.001;
 /// Traces en f32 : seule la division du flou peut différer d'un ulp ou deux.
 pub const TOLERANCE_TRAIL: f32 = 1e-5;
 pub const TRAIL_PASSES: usize = 50;
@@ -57,7 +60,7 @@ fn run_inner() -> Result<bool, String> {
     let gpu = Gpu::new(&instance, None)?;
     println!("adaptateur : {}", gpu.adapter_name());
 
-    let exact = compare(&gpu, wgpu::TextureFormat::Rgba32Float, SELF_TEST_STEPS)?;
+    let exact = compare(&gpu, wgpu::TextureFormat::Rgba32Float, SELF_TEST_STEPS, 0.0)?;
     let alive = exact.max_b > MIN_ALIVE_B;
     let formula_ok = exact.max_error < TOLERANCE_F32 && alive;
     println!(
@@ -74,12 +77,25 @@ fn run_inner() -> Result<bool, String> {
         n = SELF_TEST_SIZE,
     );
 
-    let display = compare(&gpu, wgpu::TextureFormat::Rgba16Float, 1)?;
+    let display = compare(&gpu, wgpu::TextureFormat::Rgba16Float, 1, 0.0)?;
     let display_ok = display.max_error < TOLERANCE_F16;
     println!(
         "[{}] chemin d'affichage (f16, 1 pas) : écart max {:.3e} (tolérance {TOLERANCE_F16:.0e})",
         verdict(display_ok),
         display.max_error,
+    );
+
+    let fed = compare(
+        &gpu,
+        wgpu::TextureFormat::Rgba32Float,
+        FEED_STEPS,
+        TEST_FEED,
+    )?;
+    let fed_ok = fed.max_error < TOLERANCE_F32;
+    println!(
+        "[{}] apport des traces à B (f32, {FEED_STEPS} pas, trail_feed {TEST_FEED}) : écart max {:.3e} (tolérance {TOLERANCE_F32:.0e})",
+        verdict(fed_ok),
+        fed.max_error,
     );
 
     let trail = compare_trail(&gpu)?;
@@ -93,22 +109,21 @@ fn run_inner() -> Result<bool, String> {
     let agents = compare_agents(&gpu)?;
     let agents_ok = agents.max_error < TOLERANCE_AGENTS
         && agents.deposit_gpu == agents.deposit_cpu
-        && agents.seeded == TEST_SEED_COUNT as usize
-        && agents.seeded_outside == 0;
+        && agents.cells_differing == 0
+        && agents.seeded_inside == TEST_SEED_COUNT as usize;
     println!(
         "[{}] agents ({AGENT_TEST_COUNT} agents, 1 pas) : écart max position/angle {:.3e} (tolérance {TOLERANCE_AGENTS:.0e}), \
          dépôt total GPU {} / CPU {}, {} cellule(s) de dépôt différente(s), \
-         {} agents ensemencés dont {} hors du pinceau",
+         {} agents sur {TEST_SEED_COUNT} replacés sous le pinceau par le GPU",
         verdict(agents_ok),
         agents.max_error,
         agents.deposit_gpu,
         agents.deposit_cpu,
         agents.cells_differing,
-        agents.seeded,
-        agents.seeded_outside,
+        agents.seeded_inside,
     );
 
-    let passed = formula_ok && display_ok && trail_ok && agents_ok;
+    let passed = formula_ok && display_ok && fed_ok && trail_ok && agents_ok;
     println!(
         "Self-test GPU/CPU : {}",
         if passed { "RÉUSSI" } else { "ÉCHEC" }
@@ -121,7 +136,13 @@ fn verdict(ok: bool) -> &'static str {
 }
 
 /// Exécute `steps` pas sur GPU et sur CPU à partir du motif du self-test et renvoie l'écart maximal.
-fn compare(gpu: &Gpu, format: wgpu::TextureFormat, steps: usize) -> Result<Outcome, String> {
+/// `feed` : apport des traces à B ; s'il est non nul, les traces reçoivent un bruit reproductible.
+fn compare(
+    gpu: &Gpu,
+    format: wgpu::TextureFormat,
+    steps: usize,
+    feed: f32,
+) -> Result<Outcome, String> {
     let n = SELF_TEST_SIZE;
     let size = n as u32;
     let params = self_test_params();
@@ -135,10 +156,18 @@ fn compare(gpu: &Gpu, format: wgpu::TextureFormat, steps: usize) -> Result<Outco
         let w = world.edit();
         w.set_medium(&params);
         w.init_mode = InitMode::CenterSquare as u32;
+        w.trail_feed = feed;
     }
     world.upload(&gpu.queue);
-    // Traces nulles (tampons initialisés à zéro par wgpu) et trail_feed = 0 : le milieu seul est comparé.
+    // Sans apport, traces nulles (tampons initialisés à zéro par wgpu) : le milieu seul est comparé.
     let trail = Trail::new(&gpu.device, size);
+    let trail_values = if feed > 0.0 {
+        noise(n * n, 13, 10.0)
+    } else {
+        vec![0.0; n * n]
+    };
+    gpu.queue
+        .write_buffer(&trail.map, 0, bytemuck::cast_slice(&trail_values));
     let mut medium = Medium::with_format(&gpu.device, size, format, &world, &trail.map);
 
     let bytes_per_row = size * texel_bytes;
@@ -174,6 +203,7 @@ fn compare(gpu: &Gpu, format: wgpu::TextureFormat, steps: usize) -> Result<Outco
     let (mut na, mut nb) = (vec![0.0; n * n], vec![0.0; n * n]);
     for _ in 0..steps {
         step(&a, &b, &mut na, &mut nb, n, n, &params);
+        feed_trail(&mut nb, &trail_values, params.dt, feed);
         std::mem::swap(&mut a, &mut na);
         std::mem::swap(&mut b, &mut nb);
     }
@@ -254,13 +284,12 @@ fn physarum_rig(gpu: &Gpu) -> PhysarumRig {
         w.set_medium(&self_test_params());
         w.set_agents(&JONES);
         w.coupling = TEST_COUPLING;
-        w.agent_count = AGENT_TEST_COUNT;
         w.init_mode = InitMode::CenterSquare as u32;
     }
-    world.upload(&gpu.queue);
     let trail = Trail::new(&gpu.device, size);
     let medium = Medium::new(&gpu.device, size, &world, &trail.map);
-    let mut agents = Agents::new(&gpu.device, &world, &medium, &trail, AGENT_TEST_COUNT);
+    let mut agents = Agents::new(&gpu.device, &mut world, &medium, &trail, AGENT_TEST_COUNT);
+    world.upload(&gpu.queue);
     agents.skip_init(); // positions et générateurs fournis par le CPU
     PhysarumRig {
         world,
@@ -311,8 +340,8 @@ fn compare_trail(gpu: &Gpu) -> Result<f32, String> {
 
 struct AgentsOutcome {
     max_error: f32,
-    seeded: usize,
-    seeded_outside: usize,
+    /// Agents de la plage d'ensemencement trouvés dans le disque du pinceau, mesuré sur le GPU.
+    seeded_inside: usize,
     deposit_gpu: u64,
     deposit_cpu: u64,
     cells_differing: usize,
@@ -405,13 +434,13 @@ fn compare_agents(gpu: &Gpu) -> Result<AgentsOutcome, String> {
         d.min(period - d)
     };
     let mut max_error: f32 = 0.0;
-    let mut seeded_outside = 0;
+    let mut seeded_inside = 0;
     for (i, (np, na)) in expected.iter().enumerate() {
         if seeded(i) {
             let dx = torus(gpu_pos[i][0], TEST_BRUSH[0], size as f32);
             let dy = torus(gpu_pos[i][1], TEST_BRUSH[1], size as f32);
-            if (dx * dx + dy * dy).sqrt() > TEST_BRUSH[2] + 1e-3 {
-                seeded_outside += 1;
+            if (dx * dx + dy * dy).sqrt() <= TEST_BRUSH[2] + 1e-3 {
+                seeded_inside += 1;
             }
             continue;
         }
@@ -423,8 +452,7 @@ fn compare_agents(gpu: &Gpu) -> Result<AgentsOutcome, String> {
     let total = |d: &[u32]| d.iter().map(|v| u64::from(*v)).sum::<u64>();
     Ok(AgentsOutcome {
         max_error,
-        seeded: (0..count).filter(|i| seeded(*i)).count(),
-        seeded_outside,
+        seeded_inside,
         deposit_gpu: total(gpu_deposit),
         deposit_cpu: total(&cpu_deposit),
         cells_differing: gpu_deposit

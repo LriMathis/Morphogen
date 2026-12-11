@@ -138,12 +138,11 @@ impl State {
             apply_settings(w, &settings);
             w.init_mode = InitMode::RandomSeeds as u32;
             w.seed = 1;
-            w.agent_count = AGENT_COUNT;
             [w.aspect_x, w.aspect_y] = contain_aspect(config.width, config.height);
         }
         let trail = Trail::new(&gpu.device, SIM_SIZE);
         let medium = Medium::new(&gpu.device, SIM_SIZE, &world, &trail.map);
-        let agents = Agents::new(&gpu.device, &world, &medium, &trail, AGENT_COUNT);
+        let agents = Agents::new(&gpu.device, &mut world, &medium, &trail, AGENT_COUNT);
         let display = Display::new(&gpu.device, config.format, &world, &medium, &trail.map);
         let profiler = Profiler::new(&gpu.device, &gpu.queue, gpu.timestamps);
 
@@ -282,7 +281,7 @@ impl State {
         // Panneau d'abord : ses actions s'appliquent à ce frame.
         let raw_input = self.egui_state.take_egui_input(&self.window);
         let mut actions = panel::Actions::default();
-        let output = self.egui_ctx.run_ui(raw_input, |ui| {
+        let mut output = self.egui_ctx.run_ui(raw_input, |ui| {
             actions = panel::show(ui.ctx(), &mut self.settings, &self.stats);
         });
         self.egui_state
@@ -313,8 +312,16 @@ impl State {
             w.brush_active = u32::from(self.brush.active);
             self.brush.changed = false;
         }
+        self.clock.paused = self.settings.paused;
+        let ticks = self.clock.advance(elapsed_ms);
         // Ensemencement : les SEED_PER_FRAME agents suivants du tampon circulaire vont sous le pinceau.
-        let seeding = self.brush.active
+        // Seulement si la simulation avance (en pause, le tampon n'avance pas) et si le pinceau est dans
+        // le carré : hors du carré, le repli torique ensemencerait de l'autre côté de la carte.
+        let inside = (0.0..SIM_SIZE as f32).contains(&self.brush.x)
+            && (0.0..SIM_SIZE as f32).contains(&self.brush.y);
+        let seeding = ticks > 0
+            && inside
+            && self.brush.active
             && self.settings.agents_on
             && self.settings.brush_mode == BrushMode::Agents;
         if seeding {
@@ -325,8 +332,6 @@ impl State {
         } else if self.world.params().seed_count != 0 {
             self.world.edit().seed_count = 0;
         }
-        self.clock.paused = self.settings.paused;
-        let ticks = self.clock.advance(elapsed_ms);
 
         // Textures d'egui appliquées avant l'image : si l'acquisition échoue, l'atlas de polices
         // ne doit pas être perdu (une mise à jour partielle sans allocation fait paniquer egui-wgpu).
@@ -339,6 +344,8 @@ impl State {
         for id in &output.textures_delta.free {
             self.egui_renderer.free_texture(id);
         }
+        // Mises à jour appliquées : à vider, sinon egui signale en debug des deltas perdus (panic).
+        output.textures_delta.clear();
 
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame)
@@ -374,7 +381,10 @@ impl State {
         // Uniform écrit une seule fois, avant l'encodage de toutes les passes de la frame.
         self.world.upload(&self.gpu.queue);
         let substeps = if ticks > 0 { self.settings.substeps } else { 0 };
+        // Agents arrêtés : les traces continuent de décroître (sinon elles resteraient figées à l'écran
+        // et continueraient de nourrir B).
         let agents_on = ticks > 0 && self.settings.agents_on;
+        let trail_on = ticks > 0;
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         // Par tick : agents, traces, puis milieu. Seul le premier tick est horodaté.
         for tick in 0..ticks.max(1) {
@@ -392,6 +402,8 @@ impl State {
                     self.medium.current,
                     ts(Pass::Agents),
                 );
+            }
+            if trail_on {
                 self.agents
                     .encode_trail(&mut encoder, self.medium.current, ts(Pass::Trail));
             }
@@ -468,7 +480,6 @@ fn apply_settings(w: &mut WorldParams, s: &Settings) {
     w.coupling = s.coupling;
     w.trail_feed = s.trail_feed;
     w.trail_gain = s.trail_gain;
-    w.agents_on = u32::from(s.agents_on);
     w.brush_mode = s.brush_mode as u32;
     w.brush_radius = s.brush_radius;
 }

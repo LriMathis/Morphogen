@@ -1,7 +1,7 @@
 //! Panneau egui. Les réglages ne recompilent rien : ils mettent à jour des uniforms.
 
 use crate::sim::medium::presets::PRESETS;
-use crate::sim::microbes::physarum::{AgentParams, JONES};
+use crate::sim::microbes::physarum::{AgentParams, JONES, MAX_DEPOSIT};
 use crate::sim::world::BrushMode;
 
 pub struct Settings {
@@ -181,7 +181,7 @@ pub fn show(ctx: &egui::Context, s: &mut Settings, stats: &Stats) -> Actions {
             slider(ui, &mut s.sensor_dist, 1.0..=40.0, "distance des capteurs");
             slider(ui, &mut s.turn_angle_deg, 5.0..=90.0, "rotation (°)");
             slider(ui, &mut s.step, 0.2..=4.0, "pas");
-            slider(ui, &mut s.deposit, 0.5..=20.0, "dépôt");
+            slider(ui, &mut s.deposit, 0.5..=MAX_DEPOSIT, "dépôt");
             slider(ui, &mut s.decay, 0.01..=0.5, "décroissance");
             slider(ui, &mut s.coupling, 0.0..=200.0, "attrait du morphogène B");
             slider(ui, &mut s.trail_feed, 0.0..=0.001, "traces vers B");
@@ -194,6 +194,35 @@ pub fn show(ctx: &egui::Context, s: &mut Settings, stats: &Stats) -> Actions {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn reglages_par_defaut_egaux_aux_valeurs_de_jones() {
+        let p = Settings::default().agent_params();
+        for (got, want) in [
+            (p.sensor_angle, JONES.sensor_angle),
+            (p.turn_angle, JONES.turn_angle),
+            (p.sensor_dist, JONES.sensor_dist),
+            (p.step, JONES.step),
+            (p.deposit, JONES.deposit),
+            (p.decay, JONES.decay),
+        ] {
+            assert!((got - want).abs() < 1e-6, "{got} != {want}");
+        }
+    }
+
+    #[test]
+    fn angles_du_panneau_en_degres_vers_radians() {
+        let s = Settings {
+            sensor_angle_deg: 90.0,
+            turn_angle_deg: 180.0,
+            ..Settings::default()
+        };
+        let p = s.agent_params();
+        assert!((p.sensor_angle - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        assert!((p.turn_angle - std::f32::consts::PI).abs() < 1e-6);
+    }
+
     #[test]
     fn les_polices_du_panneau_contiennent_les_lettres_accentuees() {
         // Sans la fonctionnalité `default_fonts` d'egui, aucun glyphe : le texte s'affiche en rectangles.

@@ -46,7 +46,7 @@ pub struct WorldParams {
     pub agent_count: u32,
     pub seed_offset: u32,
     pub seed_count: u32,
-    pub agents_on: u32,
+    pub _pad_agents: u32,
     // affichage
     pub aspect_x: f32,
     pub aspect_y: f32,
