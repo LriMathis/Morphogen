@@ -1,4 +1,5 @@
 mod app;
+mod experiment;
 mod gpu;
 mod render;
 mod selftest;

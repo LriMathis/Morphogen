@@ -6,7 +6,10 @@ use crate::sim::microbes::physarum::{AgentParams, JONES, MAX_DEPOSIT};
 use crate::sim::world::BrushMode;
 use crate::ui::help::{self, Help};
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
+    /// Graine de l'initialisation du milieu et des agents : la même graine rejoue la même expérience.
+    pub seed: u32,
     pub preset: usize,
     pub f: f32,
     pub k: f32,
@@ -41,6 +44,11 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// Graine suivante (bouton « nouvelle graine »).
+    pub fn next_seed(&mut self) {
+        self.seed = self.seed.wrapping_add(1);
+    }
+
     /// Mode envoyé au GPU : le mode brut l'emporte sur le mode choisi.
     pub fn render_mode(&self) -> u32 {
         if self.raw { optics::RAW } else { self.mode }
@@ -66,6 +74,7 @@ impl Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            seed: 1,
             preset: 0,
             f: PRESETS[0].f,
             k: PRESETS[0].k,
@@ -332,6 +341,14 @@ pub fn show(ctx: &egui::Context, s: &mut Settings, stats: &Stats) -> Actions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nouvelle_graine_change_la_graine() {
+        let mut s = Settings::default();
+        let before = s.seed;
+        s.next_seed();
+        assert_ne!(s.seed, before);
+    }
 
     #[test]
     fn le_mode_brut_l_emporte_et_le_masque_suit_les_cases() {

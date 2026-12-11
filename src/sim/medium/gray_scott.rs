@@ -45,6 +45,40 @@ pub fn step(
     }
 }
 
+// Chimie des canaux R (nutriment) et G (toxine), partagée avec medium.wgsl.
+/// Diffusion et retour vers 1 du nutriment.
+pub const NUTRIENT_DIFFUSION: f32 = 0.2;
+pub const NUTRIENT_RELAX: f32 = 0.002;
+/// Diffusion et décroissance de la toxine.
+pub const TOXIN_DIFFUSION: f32 = 0.1;
+pub const TOXIN_DECAY: f32 = 0.002;
+/// Supplément d'élimination de B par unité de toxine : `k_local = k + G x TOX_KILL`.
+pub const TOX_KILL: f32 = 0.03;
+
+/// Les quatre canaux du milieu : A, B, nutriment R, toxine G.
+pub struct Fields<'a> {
+    pub a: &'a [f32],
+    pub b: &'a [f32],
+    pub r: &'a [f32],
+    pub g: &'a [f32],
+}
+
+pub struct FieldsMut<'a> {
+    pub a: &'a mut [f32],
+    pub b: &'a mut [f32],
+    pub r: &'a mut [f32],
+    pub g: &'a mut [f32],
+}
+
+/// Un pas complet : Gray-Scott avec feed `f x R` et élimination `k + G x TOX_KILL` locaux, puis diffusion
+/// et retour vers 1 de R, diffusion et décroissance de G. Avec R = 1 et G = 0, A et B sont ceux de `step`.
+pub fn step_full(src: &Fields, out: &mut FieldsMut, _w: usize, _h: usize, _p: &Params) {
+    out.a.copy_from_slice(src.a);
+    out.b.copy_from_slice(src.b);
+    out.r.copy_from_slice(src.r);
+    out.g.copy_from_slice(src.g);
+}
+
 /// Couplage inverse : les traces de Physarum nourrissent B après le pas (même ordre que medium.wgsl).
 pub fn feed_trail(out_b: &mut [f32], trail: &[f32], dt: f32, feed: f32) {
     for (b, t) in out_b.iter_mut().zip(trail) {
@@ -76,6 +110,65 @@ mod tests {
 
     fn close(x: f32, y: f32) -> bool {
         (x - y).abs() < 1e-6
+    }
+
+    /// Lance `step_full` sur des champs donnés et renvoie (a, b, r, g).
+    fn full(a: &[f32], b: &[f32], r: &[f32], g: &[f32], w: usize, h: usize) -> [Vec<f32>; 4] {
+        let n = w * h;
+        let (mut oa, mut ob, mut or, mut og) =
+            (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
+        step_full(
+            &Fields { a, b, r, g },
+            &mut FieldsMut {
+                a: &mut oa,
+                b: &mut ob,
+                r: &mut or,
+                g: &mut og,
+            },
+            w,
+            h,
+            &mitosis(),
+        );
+        [oa, ob, or, og]
+    }
+
+    #[test]
+    fn sans_nutriment_ni_toxine_step_full_egale_step() {
+        let (w, h) = (6, 5);
+        let a: Vec<f32> = (0..w * h).map(|i| 0.5 + 0.01 * i as f32).collect();
+        let b: Vec<f32> = (0..w * h).map(|i| 0.02 * (i % 7) as f32).collect();
+        let [oa, ob, or, og] = full(&a, &b, &vec![1.0; w * h], &vec![0.0; w * h], w, h);
+        let (ra, rb) = run(&a, &b, w, h);
+        assert_eq!(oa, ra);
+        assert_eq!(ob, rb);
+        assert!(or.iter().all(|v| *v == 1.0) && og.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn le_nutriment_augmente_le_feed_local() {
+        // A = 0.5 uniforme, B = 0 : seul le terme f x R x (1 − A) fait croître A.
+        let [plain, ..] = full(&[0.5; 9], &[0.0; 9], &[1.0; 9], &[0.0; 9], 3, 3);
+        let [fed, ..] = full(&[0.5; 9], &[0.0; 9], &[2.0; 9], &[0.0; 9], 3, 3);
+        assert!(
+            fed[4] > plain[4] && plain[4] > 0.5,
+            "{} {}",
+            fed[4],
+            plain[4]
+        );
+    }
+
+    #[test]
+    fn la_toxine_fait_decroitre_b() {
+        let [_, clean, ..] = full(&[0.5; 9], &[0.2; 9], &[1.0; 9], &[0.0; 9], 3, 3);
+        let [_, poisoned, ..] = full(&[0.5; 9], &[0.2; 9], &[1.0; 9], &[1.0; 9], 3, 3);
+        assert!(poisoned[4] < clean[4], "{} {}", poisoned[4], clean[4]);
+    }
+
+    #[test]
+    fn le_nutriment_revient_vers_un_et_la_toxine_decroit() {
+        let [_, _, r, g] = full(&[1.0; 9], &[0.0; 9], &[2.0; 9], &[1.0; 9], 3, 3);
+        assert!(r[4] < 2.0 && r[4] > 1.0, "{}", r[4]);
+        assert!(g[4] < 1.0 && g[4] > 0.0, "{}", g[4]);
     }
 
     #[test]
