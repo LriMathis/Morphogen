@@ -30,6 +30,9 @@ pub fn apply_settings(w: &mut WorldParams, s: &Settings) {
     w.bloom_knee = s.bloom_knee;
     w.bloom_intensity = s.bloom_intensity;
     w.vignette = s.vignette;
+    w.substeps = s.substeps;
+    w.bact_mutation = s.mutation;
+    w.bact_move_cost = s.move_cost;
     w.brush_mode = s.brush_mode as u32;
     w.brush_radius = s.brush_radius;
 }

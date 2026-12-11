@@ -16,6 +16,7 @@ pub enum BrushMode {
     Nutrient = 2,
     Toxin = 3,
     Eraser = 4,
+    Bacteria = 5,
 }
 
 /// Miroir de `struct World` (world.wgsl).
@@ -49,7 +50,8 @@ pub struct WorldParams {
     pub agent_count: u32,
     pub seed_offset: u32,
     pub seed_count: u32,
-    pub _pad_agents: u32,
+    /// Sous-pas du milieu par tick : la consommation des bactéries y est répartie.
+    pub substeps: u32,
     // microscope
     pub aspect_x: f32,
     pub aspect_y: f32,
@@ -67,6 +69,13 @@ pub struct WorldParams {
     /// Taille de la cible de rendu en pixels.
     pub screen_w: f32,
     pub screen_h: f32,
+    // bactéries
+    /// Naissances d'ensemencement de ce tick (pinceau « bactéries »).
+    pub bact_seed_count: u32,
+    /// Change à chaque frame : les bactéries ensemencées ne se ressemblent pas d'une frame à l'autre.
+    pub bact_seed_salt: u32,
+    pub bact_mutation: f32,
+    pub bact_move_cost: f32,
 }
 
 impl WorldParams {

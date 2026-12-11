@@ -1,7 +1,7 @@
 //! Référence CPU des bactéries : génome, course et culbute, métabolisme, liste libre. `bacteria.wgsl`
 //! reproduit exactement ces calculs (même ordre des tirages aléatoires : culbute, angle, toxine).
 
-use super::physarum::{cell, rand01, wrap};
+use super::physarum::{rand01, wrap};
 
 /// Capacité de la population (emplacements).
 pub const CAPACITY: u32 = 1 << 20;
@@ -402,6 +402,5 @@ mod tests {
             assert_eq!(free.len(), pool.free.len(), "doublon dans la liste libre");
             assert!(free.iter().all(|&s| !pool.alive[s as usize]));
         }
-        let _ = (cell(0.0, 0.0, 1), wrap(0.0, 1.0)); // mêmes outils que Physarum
     }
 }

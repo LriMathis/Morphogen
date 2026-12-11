@@ -5,6 +5,8 @@
 @group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var dst: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(3) var<storage, read> trail: array<f32>;
+@group(0) @binding(4) var<storage, read> consumed: array<u32>; // nutriment mangé par les bactéries
+const CONSUME_SCALE = 4096.0; // = CONSUME_SCALE de bacteria.rs
 
 // Canaux : r = nutriment, g = toxine, b = morphogène A, a = morphogène B.
 fn load(c: vec2i, size: vec2i) -> vec4f {
@@ -46,6 +48,10 @@ fn step_main(@builtin(global_invocation_id) gid: vec3u) {
 
   // Couplage inverse : les traces nourrissent B. Avec trail_feed = 0, nb est inchangé à l'identique.
   nb += world.dt * world.trail_feed * trail[c.y * size.x + c.x];
+  // Nutriment mangé par les bactéries au tick précédent, réparti sur les sous-pas (`consume` de gray_scott.rs).
+  // Sans bactérie, consumed = 0 et nr est inchangé à l'identique.
+  let eaten = f32(consumed[c.y * size.x + c.x]) / (CONSUME_SCALE * f32(max(world.substeps, 1u)));
+  nr = max(nr - eaten, 0.0);
 
   // Pinceaux (= BrushMode, et `apply_brush` de gray_scott.rs) : 0 morphogène B, 2 nutriment, 3 toxine,
   // 4 gomme ; 1 ensemence les agents (agents.wgsl).

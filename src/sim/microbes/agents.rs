@@ -8,11 +8,16 @@ use crate::sim::world::{World, shader_module, world_layout_entry};
 const AGENT_WORKGROUP: u32 = 256;
 const GRID_WORKGROUP: u32 = 8;
 
-/// Carte des traces et tampons associés (`size` x `size`). Créés avant le milieu, qui lit `map`.
+/// Cartes par cellule des microbes (`size` x `size`), créées avant le milieu et le microscope qui les lisent :
+/// traces de Physarum et leur dépôt, nutriment consommé et couleur de lignée des bactéries.
 pub struct Trail {
     pub map: wgpu::Buffer,
     tmp: wgpu::Buffer,
     pub deposit: wgpu::Buffer,
+    /// Nutriment consommé par les bactéries pendant le tick (virgule fixe), retranché de R par le milieu.
+    pub consumed: wgpu::Buffer,
+    /// Couleur de lignée des bactéries, 3 u32 par cellule (virgule fixe), lue par le microscope.
+    pub bact_color: wgpu::Buffer,
     pub size: u32,
 }
 
@@ -24,9 +29,15 @@ impl Trail {
         encoder.clear_buffer(&self.deposit, 0, None);
     }
 
+    /// Début de tick des bactéries : consommation et couleur ne valent que pour le tick en cours.
+    pub fn clear_bacteria(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.clear_buffer(&self.consumed, 0, None);
+        encoder.clear_buffer(&self.bact_color, 0, None);
+    }
+
     pub fn new(device: &wgpu::Device, size: u32) -> Self {
         let bytes = u64::from(size) * u64::from(size) * 4;
-        let make = |label: &str| {
+        let make_sized = |label: &str, bytes: u64| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
                 size: bytes,
@@ -36,10 +47,13 @@ impl Trail {
                 mapped_at_creation: false,
             })
         };
+        let make = |label: &str| make_sized(label, bytes);
         Self {
             map: make("trail"),
             tmp: make("trail-tmp"),
             deposit: make("trail-deposit"),
+            consumed: make("bacteria-consumed"),
+            bact_color: make_sized("bacteria-color", bytes * 3),
             size,
         }
     }

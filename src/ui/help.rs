@@ -48,7 +48,8 @@ pub const BRUSH_MODE: Help = Help {
            Ensemencer : replace 2048 agents par frame dans le disque. Nutriment : double le feed local, \
            les motifs y poussent plus vite ; il diffuse puis revient lentement à la normale. Toxine : tue B \
            et fait fuir les agents ; elle diffuse et s'estompe. Gomme : remet le milieu à neuf et efface \
-           les traces dans le disque.",
+           les traces dans le disque. Bactéries : jusqu'à 1024 bactéries par frame, chacune d'une couleur \
+           de lignée tirée au hasard.",
 };
 pub const SENSOR_ANGLE: Help = Help {
     label: "angle des capteurs (°)",
@@ -110,7 +111,8 @@ pub const MODE: Help = Help {
 pub const CHANNELS: Help = Help {
     label: "canaux",
     text: "Fluorescence seulement. DAPI (bleu) marque le morphogène B, GFP (vert) les traces de Physarum, RFP \
-           (rouge) le nutriment consommé (1 − A). Les canaux s'additionnent ; en isoler un aide à lire l'image.",
+           (rouge) le nutriment consommé (1 − A), « bactéries » leur couleur de lignée. Les canaux \
+           s'additionnent ; en isoler un aide à lire l'image.",
 };
 pub const EXPOSURE: Help = Help {
     label: "exposition",
@@ -141,6 +143,29 @@ pub const RAW: Help = Help {
     label: "texture brute",
     text: "Contourne le microscope : palette directe sur B et traces en orange, sans bloom, tonemapping ni \
            oculaire. Sert à vérifier la simulation quand un rendu paraît faux.",
+};
+
+// Bactéries : course et culbute, métabolisme, génome de 8 gènes muté à la division.
+pub const BACTERIA_ON: Help = Help {
+    label: "bactéries actives",
+    text: "Met en marche ou arrête les bactéries. Chacune avance, culbute moins souvent quand le nutriment \
+           augmente (chimiotaxie), mange le nutriment, se divise au-dessus d'un seuil d'énergie et meurt \
+           à court d'énergie ou dans la toxine.",
+};
+pub const MUTATION: Help = Help {
+    label: "mutation",
+    text: "Probabilité, pour chacun des 8 gènes, de gagner ou perdre une unité à chaque division (vitesse, \
+           culbute, chimiotaxie, seuil de division, résistance, couleur, coopération, efficacité). Plus \
+           haut : les lignées divergent vite et les couleurs se mélangent.",
+};
+pub const MOVE_COST: Help = Help {
+    label: "coût du mouvement",
+    text: "Énergie perdue par cellule parcourue. Plus haut : les bactéries rapides meurent de faim, la \
+           sélection favorise les lentes et les efficaces ; à 0, seule la nourriture compte.",
+};
+pub const BACTERIA_RESET: Help = Help {
+    label: "vider les bactéries",
+    text: "Supprime toutes les bactéries. Les ensemencer ensuite avec le pinceau « bactéries ».",
 };
 
 // Expérience : reproductibilité et partage.
@@ -196,6 +221,10 @@ pub const SECTIONS: &[(&str, &[Help])] = &[
             TRAIL_FEED,
             AGENTS_RESET,
         ],
+    ),
+    (
+        "Bactéries",
+        &[BACTERIA_ON, MUTATION, MOVE_COST, BACTERIA_RESET],
     ),
     (
         "Expérience",
@@ -278,6 +307,10 @@ mod tests {
             "sauvegarder",
             "charger",
             "capture PNG (P)",
+            "bactéries actives",
+            "mutation",
+            "coût du mouvement",
+            "vider les bactéries",
         ] {
             assert!(labels.contains(&expected), "aide manquante : {expected}");
         }

@@ -108,6 +108,15 @@ pub fn apply_brush(mode: u32, cell: [f32; 4]) -> [f32; 4] {
     }
 }
 
+/// Nutriment mangé par les bactéries (virgule fixe `scale`), retranché de R à chaque sous-pas par fraction
+/// `1 / substeps`, sans descendre sous 0 (même ordre que medium.wgsl).
+pub fn consume(r: &mut [f32], consumed: &[u32], scale: f32, substeps: u32) {
+    let parts = scale * substeps.max(1) as f32;
+    for (v, &c) in r.iter_mut().zip(consumed) {
+        *v = (*v - c as f32 / parts).max(0.0);
+    }
+}
+
 /// Couplage inverse : les traces de Physarum nourrissent B après le pas (même ordre que medium.wgsl).
 pub fn feed_trail(out_b: &mut [f32], trail: &[f32], dt: f32, feed: f32) {
     for (b, t) in out_b.iter_mut().zip(trail) {
@@ -198,6 +207,16 @@ mod tests {
         let [_, _, r, g] = full(&[1.0; 9], &[0.0; 9], &[2.0; 9], &[1.0; 9], 3, 3);
         assert!(r[4] < 2.0 && r[4] > 1.0, "{}", r[4]);
         assert!(g[4] < 1.0 && g[4] > 0.0, "{}", g[4]);
+    }
+
+    #[test]
+    fn la_consommation_retranche_du_nutriment_sans_passer_sous_zero() {
+        let mut r = vec![1.0, 1.0, 0.001];
+        consume(&mut r, &[0, 4096 * 4, 4096], 4096.0, 4);
+        assert_eq!(r, vec![1.0, 0.0, 0.0]);
+        let mut r = vec![1.0];
+        consume(&mut r, &[2048], 4096.0, 2);
+        assert_eq!(r, vec![0.75]);
     }
 
     #[test]

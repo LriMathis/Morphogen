@@ -15,7 +15,7 @@ pub const EXTENSION: &str = "morpho";
 /// Écrit les réglages de l'expérience. L'état de l'interface (pause, aide, texture brute, pinceau) n'en
 /// fait pas partie. Les flottants sont écrits au plus court sans perte : la relecture est exacte.
 pub fn to_text(s: &Settings) -> String {
-    let lines: [(&str, String); 24] = [
+    let lines: [(&str, String); 28] = [
         ("seed", s.seed.to_string()),
         ("preset", s.preset.to_string()),
         ("f", s.f.to_string()),
@@ -40,6 +40,10 @@ pub fn to_text(s: &Settings) -> String {
         ("bloom_intensity", s.bloom_intensity.to_string()),
         ("vignette", s.vignette.to_string()),
         ("trail_weight", s.trail_weight.to_string()),
+        ("bacteria_on", s.bacteria_on.to_string()),
+        ("mutation", s.mutation.to_string()),
+        ("move_cost", s.move_cost.to_string()),
+        ("bacteria_fluo", s.bact_fluo.to_string()),
     ];
     let mut text = format!("# Preset Morphogen\nformat = {FORMAT}\n");
     for (key, value) in lines {
@@ -134,6 +138,10 @@ pub fn from_text(text: &str) -> Result<(Settings, Vec<String>), String> {
             }
             "vignette" => s.vignette = parse_in(value, n, key, limits::VIGNETTE)?,
             "trail_weight" => s.trail_weight = parse_in(value, n, key, limits::TRAIL_WEIGHT)?,
+            "bacteria_on" => s.bacteria_on = parse(value, n, key)?,
+            "mutation" => s.mutation = parse_in(value, n, key, limits::MUTATION)?,
+            "move_cost" => s.move_cost = parse_in(value, n, key, limits::MOVE_COST)?,
+            "bacteria_fluo" => s.bact_fluo = parse(value, n, key)?,
             "format" => return Err(format!("ligne {n} : « format » répété")),
             _ => warnings.push(format!("ligne {n} : clé inconnue ignorée : « {key} »")),
         }
@@ -238,6 +246,10 @@ mod tests {
             bloom_intensity: 0.4,
             vignette: 0.6,
             trail_weight: 0.0123,
+            bacteria_on: false,
+            mutation: 0.07,
+            move_cost: 0.02,
+            bact_fluo: false,
             ..Settings::default()
         }
     }

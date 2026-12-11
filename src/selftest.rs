@@ -212,7 +212,7 @@ fn run_inner() -> Result<bool, String> {
     );
 
     let mut post_ok = true;
-    let all = optics::DAPI | optics::GFP | optics::RFP;
+    let all = optics::DAPI | optics::GFP | optics::RFP | optics::BACT;
     for (mode, mask, name) in [
         (optics::BRIGHTFIELD, all, "fond clair"),
         (optics::PHASE, all, "contraste de phase"),
@@ -329,7 +329,7 @@ fn compare(
     };
     gpu.queue
         .write_buffer(&trail.map, 0, bytemuck::cast_slice(&trail_values));
-    let mut medium = Medium::with_format(&gpu.device, size, format, &world, &trail.map);
+    let mut medium = Medium::with_format(&gpu.device, size, format, &world, &trail);
 
     let bytes_per_row = size * texel_bytes;
     assert_eq!(bytes_per_row % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
@@ -487,7 +487,7 @@ fn physarum_rig(gpu: &Gpu) -> PhysarumRig {
         w.init_mode = CHEM_INIT_MODE;
     }
     let trail = Trail::new(&gpu.device, size);
-    let medium = Medium::new(&gpu.device, size, &world, &trail.map);
+    let medium = Medium::new(&gpu.device, size, &world, &trail);
     let mut agents = Agents::new(&gpu.device, &mut world, &medium, &trail, AGENT_TEST_COUNT);
     world.upload(&gpu.queue);
     agents.skip_init(); // positions et générateurs fournis par le CPU
@@ -751,14 +751,28 @@ fn compare_post(gpu: &Gpu, mode: u32, fluo_mask: u32, bloom: f32) -> Result<(u8,
     };
     gpu.queue
         .write_buffer(&trail_buffers.map, 0, bytemuck::cast_slice(&trail));
-    let mut medium = Medium::new(&gpu.device, size, &world, &trail_buffers.map);
+    // Couleur des bactéries : jusqu'à 3 bactéries par cellule, en virgule fixe (aucune pour le bloom).
+    let bact_color: Vec<u32> = if bloom > 0.0 {
+        vec![0; n * n * 3]
+    } else {
+        noise(n * n * 3, 23, 3.0)
+            .iter()
+            .map(|v| (v * optics::COLOR_SCALE) as u32)
+            .collect()
+    };
+    gpu.queue.write_buffer(
+        &trail_buffers.bact_color,
+        0,
+        bytemuck::cast_slice(&bact_color),
+    );
+    let mut medium = Medium::new(&gpu.device, size, &world, &trail_buffers);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let microscope = Microscope::new(
         &gpu.device,
         format,
         &world,
         &medium,
-        &trail_buffers.map,
+        &trail_buffers,
         size,
         size,
     );
@@ -797,6 +811,7 @@ fn compare_post(gpu: &Gpu, mode: u32, fluo_mask: u32, bloom: f32) -> Result<(u8,
         a: channel(i, 2),
         b: channel(i, 3),
         trail: trail[i],
+        bact: [0, 1, 2].map(|c| bact_color[i * 3 + c] as f32 / optics::COLOR_SCALE),
     };
     let image = read_texture(gpu, &target, 4)?;
     let level0 = if bloom > 0.0 {
@@ -867,7 +882,7 @@ fn run_experiment(gpu: &Gpu, s: &Settings) -> Result<(Vec<u8>, Vec<u8>), String>
         w.init_mode = InitMode::RandomSeeds as u32;
     }
     let trail = Trail::new(&gpu.device, REPLAY_SIZE);
-    let mut medium = Medium::new(&gpu.device, REPLAY_SIZE, &world, &trail.map);
+    let mut medium = Medium::new(&gpu.device, REPLAY_SIZE, &world, &trail);
     let mut agents = Agents::new(&gpu.device, &mut world, &medium, &trail, REPLAY_AGENTS);
     world.upload(&gpu.queue);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());

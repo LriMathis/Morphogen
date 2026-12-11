@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Début et fin de chaque passe mesurée, dans l'ordre de `Pass`.
-const QUERY_COUNT: u32 = 12;
+const QUERY_COUNT: u32 = 14;
 
 /// Passes mesurées. Seul le premier tick de la frame est horodaté : les temps sont par tick.
 #[derive(Clone, Copy)]
@@ -17,6 +17,7 @@ pub enum Pass {
     /// Plusieurs passes : début de la première descente, fin de la dernière remontée.
     Bloom = 4,
     Finish = 5,
+    Bacteria = 6,
 }
 const READ_EVERY: u32 = 15;
 const IDLE: u8 = 0;
@@ -37,11 +38,13 @@ pub struct Profiler {
     state: Arc<AtomicU8>,
     pending_steps: u32,
     pending_agents: bool,
+    pending_bacteria: bool,
     /// Milieu, pour `compute_steps` sous-pas (un tick).
     pub compute_ms: f32,
     pub compute_steps: u32,
     pub agents_ms: f32,
     pub trail_ms: f32,
+    pub bacteria_ms: f32,
     pub compose_ms: f32,
     pub bloom_ms: f32,
     pub finish_ms: f32,
@@ -77,10 +80,12 @@ impl Profiler {
             state: Arc::new(AtomicU8::new(IDLE)),
             pending_steps: 0,
             pending_agents: false,
+            pending_bacteria: false,
             compute_ms: f32::NAN,
             compute_steps: 0,
             agents_ms: f32::NAN,
             trail_ms: f32::NAN,
+            bacteria_ms: f32::NAN,
             compose_ms: f32::NAN,
             bloom_ms: f32::NAN,
             finish_ms: f32::NAN,
@@ -120,7 +125,14 @@ impl Profiler {
     /// Seules les frames qui calculent (`steps` : sous-pas du tick mesuré, > 0) sont échantillonnées.
     /// `agents` : vrai si les passes agents et traces ont été horodatées ; sinon leurs temps valent NaN
     /// (une requête non écrite dans la frame ne contient rien de fiable).
-    pub fn resolve(&mut self, encoder: &mut wgpu::CommandEncoder, steps: u32, agents: bool) {
+    /// `bacteria` : idem pour la passe des bactéries.
+    pub fn resolve(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        steps: u32,
+        agents: bool,
+        bacteria: bool,
+    ) {
         self.frame = self.frame.wrapping_add(1);
         let Some(q) = &self.queries else { return };
         let due = self.frame >= READ_EVERY;
@@ -130,6 +142,7 @@ impl Profiler {
         self.frame = 0;
         self.pending_steps = steps;
         self.pending_agents = agents;
+        self.pending_bacteria = bacteria;
         encoder.resolve_query_set(&q.set, 0..QUERY_COUNT, &q.resolve, 0);
         encoder.copy_buffer_to_buffer(&q.resolve, 0, &q.read, 0, u64::from(QUERY_COUNT) * 8);
         self.copied = true;
@@ -174,6 +187,11 @@ impl Profiler {
                 self.compose_ms = ms(t[6], t[7]);
                 self.bloom_ms = ms(t[8], t[9]);
                 self.finish_ms = ms(t[10], t[11]);
+                self.bacteria_ms = if self.pending_bacteria {
+                    ms(t[12], t[13])
+                } else {
+                    f32::NAN
+                };
             }
             q.read.unmap();
             self.state.store(IDLE, Ordering::Release);

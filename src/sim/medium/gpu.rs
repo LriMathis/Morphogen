@@ -2,6 +2,7 @@
 //! `bind_groups[i]` lit `textures[i]` et écrit `textures[1 - i]` ; tout est créé une seule fois.
 //! Paramètres lus dans l'uniform `World` ; les traces de Physarum peuvent nourrir B (`trail_feed`).
 
+use crate::sim::microbes::agents::Trail;
 use crate::sim::world::{World, shader_module, world_layout_entry};
 
 const WORKGROUP: u32 = 8;
@@ -30,8 +31,9 @@ pub struct Medium {
 }
 
 impl Medium {
-    /// `trail` : carte des traces (f32, `size` x `size`), lue si `trail_feed` est non nul.
-    pub fn new(device: &wgpu::Device, size: u32, world: &World, trail: &wgpu::Buffer) -> Self {
+    /// `trail` : cartes des microbes ; le milieu lit les traces (si `trail_feed` est non nul) et la
+    /// consommation de nutriment des bactéries.
+    pub fn new(device: &wgpu::Device, size: u32, world: &World, trail: &Trail) -> Self {
         Self::with_format(device, size, STATE_FORMAT, world, trail)
     }
 
@@ -41,7 +43,7 @@ impl Medium {
         size: u32,
         format: wgpu::TextureFormat,
         world: &World,
-        trail: &wgpu::Buffer,
+        trail: &Trail,
     ) -> Self {
         let source = match format {
             wgpu::TextureFormat::Rgba16Float => include_str!("medium.wgsl").to_string(),
@@ -77,6 +79,16 @@ impl Medium {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -147,7 +159,11 @@ impl Medium {
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: trail.as_entire_binding(),
+                        resource: trail.map.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: trail.consumed.as_entire_binding(),
                     },
                 ],
             })
