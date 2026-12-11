@@ -24,7 +24,9 @@ pub fn laplacian(field: &[f32], w: usize, h: usize, x: usize, y: usize) -> f32 {
     -field[row + x] + LAPLACIAN_SIDE * sides + LAPLACIAN_DIAGONAL * diagonals
 }
 
-/// Un pas explicite : lit `a`, `b`, écrit `out_a`, `out_b`, sans allocation.
+/// Un pas explicite : lit `a`, `b`, écrit `out_a`, `out_b`, sans allocation. Gray-Scott sans nutriment ni
+/// toxine : la référence d'origine, à laquelle `step_full` est comparée (le self-test utilise `step_full`).
+#[cfg(test)]
 pub fn step(
     a: &[f32],
     b: &[f32],

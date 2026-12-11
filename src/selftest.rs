@@ -5,25 +5,30 @@
 //! 4. agents : un pas de AGENT_TEST_COUNT agents (capteurs, couplage au morphogène B, dépôt), GPU contre `step_agent` ;
 //! 5. microscope : composition puis finition (bloom à 0) des 4 modes, de masques de fluorescence partiels
 //!    et du mode brut, GPU contre `optics.rs` ;
+//! 7. reproductibilité : une expérience jouée depuis ses réglages puis depuis son preset relu donne le même
+//!    état au bit près, et une autre graine donne un autre état ;
 //! 6. bloom : scène uniforme, niveau 0 attendu après descente et remontée (`optics::bloom_of_uniform`).
 //!
 //! Sur de nombreux pas, l'écart f16 grandit (la dynamique de Turing amplifie les arrondis) : ce n'est pas
 //! une erreur de formule, d'où la séparation des deux vérifications (décision du 11/12).
 //! Code de sortie : 0 si tout passe, 1 si une vérification échoue, 2 si le GPU est inutilisable.
 
+use crate::experiment::{apply_settings, preset};
 use crate::gpu::context::{Gpu, create_instance};
 use crate::gpu::profiler::Profiler;
 use crate::render::post::{Microscope, optics};
 use crate::sim::medium::gpu::{InitMode, Medium};
-use crate::sim::medium::gray_scott::{feed_trail, step};
+use crate::sim::medium::gray_scott::{Fields, FieldsMut, feed_trail, step_full};
 use crate::sim::medium::patterns::{
-    MIN_ALIVE_B, SELF_TEST_SIZE, SELF_TEST_STEPS, self_test_params, self_test_pattern,
+    CHEM_INIT_MODE, MIN_ALIVE_B, SELF_TEST_SIZE, SELF_TEST_STEPS, self_test_chem_pattern,
+    self_test_params, self_test_pattern,
 };
 use crate::sim::microbes::agents::{Agents, Trail};
 use crate::sim::microbes::physarum::{
-    JONES, cell, diffuse_decay, in_seed_range, rand01, step_agent, to_fixed, wrap,
+    JONES, cell, diffuse_decay, in_seed_range, perceived, rand01, step_agent, to_fixed, wrap,
 };
 use crate::sim::world::World;
+use crate::ui::panel::Settings;
 
 /// Parité de formule en f32 : 200 pas donnent environ 1.7e-6 sur la RTX 4070.
 pub const TOLERANCE_F32: f32 = 1e-4;
@@ -31,6 +36,10 @@ pub const TOLERANCE_F32: f32 = 1e-4;
 pub const TOLERANCE_F16: f32 = 1e-3;
 /// Microscope : écart toléré en niveaux de 8 bits (arrondis f16 de la scène et de l'écriture 8 bits).
 pub const TOLERANCE_POST: u8 = 2;
+/// Expérience rejouée par la vérification de reproductibilité.
+const REPLAY_SIZE: u32 = 256;
+const REPLAY_AGENTS: u32 = 1 << 16;
+const REPLAY_TICKS: u32 = 100;
 /// Intensité du bloom pour la vérification sur scène uniforme. Avec l'exposition BLOOM_EXPOSURE, l'image
 /// reste dans la partie raide d'ACES : une erreur de quelques pour cent sur le halo y devient visible
 /// (à l'exposition normale, la saturation la masquait).
@@ -76,7 +85,13 @@ fn run_inner() -> Result<bool, String> {
     let gpu = Gpu::new(&instance, None)?;
     println!("adaptateur : {}", gpu.adapter_name());
 
-    let exact = compare(&gpu, wgpu::TextureFormat::Rgba32Float, SELF_TEST_STEPS, 0.0)?;
+    let exact = compare(
+        &gpu,
+        wgpu::TextureFormat::Rgba32Float,
+        SELF_TEST_STEPS,
+        0.0,
+        false,
+    )?;
     let alive = exact.max_b > MIN_ALIVE_B;
     let formula_ok = exact.max_error < TOLERANCE_F32 && alive;
     println!(
@@ -93,7 +108,7 @@ fn run_inner() -> Result<bool, String> {
         n = SELF_TEST_SIZE,
     );
 
-    let display = compare(&gpu, wgpu::TextureFormat::Rgba16Float, 1, 0.0)?;
+    let display = compare(&gpu, wgpu::TextureFormat::Rgba16Float, 1, 0.0, false)?;
     let display_ok = display.max_error < TOLERANCE_F16;
     println!(
         "[{}] chemin d'affichage (f16, 1 pas) : écart max {:.3e} (tolérance {TOLERANCE_F16:.0e})",
@@ -106,8 +121,23 @@ fn run_inner() -> Result<bool, String> {
         wgpu::TextureFormat::Rgba32Float,
         FEED_STEPS,
         TEST_FEED,
+        false,
     )?;
     let fed_ok = fed.max_error < TOLERANCE_F32;
+    let chemistry = compare(
+        &gpu,
+        wgpu::TextureFormat::Rgba32Float,
+        SELF_TEST_STEPS,
+        0.0,
+        true,
+    )?;
+    let chemistry_ok = chemistry.max_error < TOLERANCE_F32;
+    println!(
+        "[{}] chimie nutriment et toxine (f32, {SELF_TEST_STEPS} pas, R et G non uniformes) : écart max {:.3e} \
+         (tolérance {TOLERANCE_F32:.0e})",
+        verdict(chemistry_ok),
+        chemistry.max_error,
+    );
     println!(
         "[{}] apport des traces à B (f32, {FEED_STEPS} pas, trail_feed {TEST_FEED}) : écart max {:.3e} (tolérance {TOLERANCE_F32:.0e})",
         verdict(fed_ok),
@@ -174,7 +204,33 @@ fn run_inner() -> Result<bool, String> {
         optics::BLOOM_LEVELS,
     );
 
-    let passed = formula_ok && display_ok && fed_ok && trail_ok && agents_ok && post_ok && bloom_ok;
+    let replay = compare_replay(&gpu)?;
+    let replay_ok = replay.identical && replay.other_seed_differs;
+    println!(
+        "[{}] reproductibilité ({REPLAY_SIZE}x{REPLAY_SIZE}, {REPLAY_AGENTS} agents, {REPLAY_TICKS} ticks) : \
+         preset relu {}, autre graine {}",
+        verdict(replay_ok),
+        if replay.identical {
+            "identique au bit près"
+        } else {
+            "DIFFÉRENT"
+        },
+        if replay.other_seed_differs {
+            "différente (attendu)"
+        } else {
+            "IDENTIQUE : la graine est ignorée"
+        },
+    );
+
+    let passed = formula_ok
+        && display_ok
+        && fed_ok
+        && chemistry_ok
+        && trail_ok
+        && agents_ok
+        && post_ok
+        && bloom_ok
+        && replay_ok;
     println!(
         "Self-test GPU/CPU : {}",
         if passed { "RÉUSSI" } else { "ÉCHEC" }
@@ -193,6 +249,7 @@ fn compare(
     format: wgpu::TextureFormat,
     steps: usize,
     feed: f32,
+    chem: bool,
 ) -> Result<Outcome, String> {
     let n = SELF_TEST_SIZE;
     let size = n as u32;
@@ -206,7 +263,11 @@ fn compare(
     {
         let w = world.edit();
         w.set_medium(&params);
-        w.init_mode = InitMode::CenterSquare as u32;
+        w.init_mode = if chem {
+            CHEM_INIT_MODE
+        } else {
+            InitMode::CenterSquare as u32
+        };
         w.trail_feed = feed;
     }
     world.upload(&gpu.queue);
@@ -249,14 +310,37 @@ fn compare(
     );
     gpu.queue.submit([encoder.finish()]);
 
-    // Référence CPU pendant que le GPU calcule.
-    let (mut a, mut b) = self_test_pattern(n);
-    let (mut na, mut nb) = (vec![0.0; n * n], vec![0.0; n * n]);
+    // Référence CPU pendant que le GPU calcule. Hors chimie : nutriment 1 et toxine 0, qui doivent le rester.
+    let [mut a, mut b, mut r, mut g] = if chem {
+        self_test_chem_pattern(n)
+    } else {
+        let (a, b) = self_test_pattern(n);
+        [a, b, vec![1.0; n * n], vec![0.0; n * n]]
+    };
+    let [mut na, mut nb, mut nr, mut ng] = [0; 4].map(|_| vec![0.0; n * n]);
     for _ in 0..steps {
-        step(&a, &b, &mut na, &mut nb, n, n, &params);
+        step_full(
+            &Fields {
+                a: &a,
+                b: &b,
+                r: &r,
+                g: &g,
+            },
+            &mut FieldsMut {
+                a: &mut na,
+                b: &mut nb,
+                r: &mut nr,
+                g: &mut ng,
+            },
+            n,
+            n,
+            &params,
+        );
         feed_trail(&mut nb, &trail_values, params.dt, feed);
         std::mem::swap(&mut a, &mut na);
         std::mem::swap(&mut b, &mut nb);
+        std::mem::swap(&mut r, &mut nr);
+        std::mem::swap(&mut g, &mut ng);
     }
 
     readback.slice(..).map_async(wgpu::MapMode::Read, |r| {
@@ -272,7 +356,7 @@ fn compare(
         .get_mapped_range()
         .map_err(|e| format!("lecture du tampon : {e:?}"))?;
 
-    // Canaux : b = morphogène A, a = morphogène B.
+    // Canaux : r = nutriment, g = toxine, b = morphogène A, a = morphogène B.
     let texel = |i: usize, channel: usize| -> f32 {
         if texel_bytes == 16 {
             bytemuck::cast_slice::<u8, f32>(&data)[i * 4 + channel]
@@ -285,7 +369,11 @@ fn compare(
         max_b: 0.0,
     };
     for i in 0..n * n {
-        let error = (texel(i, 2) - a[i]).abs().max((texel(i, 3) - b[i]).abs());
+        let error = [&r, &g, &a, &b]
+            .iter()
+            .enumerate()
+            .map(|(c, field)| (texel(i, c) - field[i]).abs())
+            .fold(0.0, f32::max);
         outcome.max_error = outcome.max_error.max(error);
         outcome.max_b = outcome.max_b.max(b[i]);
     }
@@ -335,7 +423,8 @@ fn physarum_rig(gpu: &Gpu) -> PhysarumRig {
         w.set_medium(&self_test_params());
         w.set_agents(&JONES);
         w.coupling = TEST_COUPLING;
-        w.init_mode = InitMode::CenterSquare as u32;
+        // Motif de chimie : la toxine est présente sous une partie des capteurs.
+        w.init_mode = CHEM_INIT_MODE;
     }
     let trail = Trail::new(&gpu.device, size);
     let medium = Medium::new(&gpu.device, size, &world, &trail.map);
@@ -435,7 +524,7 @@ fn compare_agents(gpu: &Gpu) -> Result<AgentsOutcome, String> {
         .encode_update(&mut encoder, &rig.trail, rig.medium.current, None);
     gpu.queue.submit([encoder.finish()]);
 
-    let (_, b) = self_test_pattern(n);
+    let [_, b, _, g] = self_test_chem_pattern(n);
     let p = &rig.world.params();
     let params = crate::sim::microbes::physarum::AgentParams {
         sensor_angle: p.sensor_angle,
@@ -447,7 +536,7 @@ fn compare_agents(gpu: &Gpu) -> Result<AgentsOutcome, String> {
     };
     let sense = |cx: u32, cy: u32| {
         let i = (cy * size + cx) as usize;
-        trail[i] + TEST_COUPLING * b[i]
+        perceived(trail[i], b[i], g[i], TEST_COUPLING)
     };
     let mut cpu_deposit = vec![0u32; n * n];
     let mut expected = Vec::with_capacity(count);
@@ -684,4 +773,70 @@ fn compare_post(gpu: &Gpu, mode: u32, fluo_mask: u32, bloom: f32) -> Result<(u8,
         }
     }
     Ok((max_error, level0))
+}
+
+struct ReplayOutcome {
+    identical: bool,
+    other_seed_differs: bool,
+}
+
+/// Joue une expérience complète (milieu, agents, traces) et renvoie l'état du milieu et les traces, en octets.
+fn run_experiment(gpu: &Gpu, s: &Settings) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let mut world = World::new(&gpu.device);
+    {
+        let w = world.edit();
+        apply_settings(w, s);
+        w.seed = s.seed;
+        w.init_mode = InitMode::RandomSeeds as u32;
+    }
+    let trail = Trail::new(&gpu.device, REPLAY_SIZE);
+    let mut medium = Medium::new(&gpu.device, REPLAY_SIZE, &world, &trail.map);
+    let mut agents = Agents::new(&gpu.device, &mut world, &medium, &trail, REPLAY_AGENTS);
+    world.upload(&gpu.queue);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    // Même ordre que la boucle de frame : agents, traces, puis sous-pas du milieu.
+    for _ in 0..REPLAY_TICKS {
+        if s.agents_on {
+            agents.encode_update(&mut encoder, &trail, medium.current, None);
+        }
+        agents.encode_trail(&mut encoder, medium.current, None);
+        medium.encode(&mut encoder, s.substeps, None);
+    }
+    gpu.queue.submit([encoder.finish()]);
+    Ok((
+        read_texture(gpu, medium.current_texture(), 8)?,
+        read_buffer(gpu, &trail.map)?,
+    ))
+}
+
+/// Une expérience modifiée est jouée depuis ses réglages, puis depuis `from_text(to_text(réglages))`.
+fn compare_replay(gpu: &Gpu) -> Result<ReplayOutcome, String> {
+    let original = Settings {
+        seed: 5,
+        f: 0.0545,
+        k: 0.062,
+        substeps: 8,
+        sensor_angle_deg: 30.0,
+        decay: 0.07,
+        coupling: 40.0,
+        trail_feed: 0.000_2,
+        ..Settings::default()
+    };
+    let (reloaded, warnings) = preset::from_text(&preset::to_text(&original))?;
+    if !warnings.is_empty() {
+        return Err(format!("preset relu avec avertissements : {warnings:?}"));
+    }
+    let first = run_experiment(gpu, &original)?;
+    let second = run_experiment(gpu, &reloaded)?;
+    let other = run_experiment(
+        gpu,
+        &Settings {
+            seed: original.seed + 1,
+            ..original.clone()
+        },
+    )?;
+    Ok(ReplayOutcome {
+        identical: first == second,
+        other_seed_differs: first != other,
+    })
 }

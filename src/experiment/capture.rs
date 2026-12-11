@@ -18,7 +18,7 @@ pub const DIR: &str = "captures";
 pub fn to_rgb(data: &[u8], width: u32, height: u32, padded_row: u32, bgra: bool) -> Vec<u8> {
     let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
     for row in data.chunks(padded_row as usize).take(height as usize) {
-        for px in row[..width as usize * 4].chunks_exact(4) {
+        for px in row[..width as usize * 4].as_chunks::<4>().0 {
             if bgra {
                 rgb.extend_from_slice(&[px[2], px[1], px[0]]);
             } else {
