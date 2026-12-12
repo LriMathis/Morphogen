@@ -226,6 +226,7 @@ impl State {
         println!("Morphogen : {}", stats.adapter);
         window.request_redraw();
 
+        let cursor = [config.width as f32 / 2.0, config.height as f32 / 2.0];
         Ok(Self {
             window,
             surface,
@@ -247,7 +248,8 @@ impl State {
             stats,
             brush: Brush::default(),
             view: View::default(),
-            cursor: [0.0, 0.0],
+            // Centre de la fenêtre : une molette avant tout mouvement zoome au centre, pas dans un coin.
+            cursor,
             panning: false,
             shift: false,
             capture: Capture::default(),

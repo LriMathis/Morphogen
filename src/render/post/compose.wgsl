@@ -111,19 +111,27 @@ fn density_map_at(uv: vec2f, full: bool) -> f32 {
   return mix(mix(t.w, t.z, f.x), mix(t.x, t.y, f.x), f.y);
 }
 
-// Densité d'un voisin (= optics::density). Sans bâtonnets : la densité complète, une seule lecture. Avec
-// les bâtonnets entièrement visibles : la base plus les bâtonnets. Pendant le fondu : les deux, mélangées.
-fn density_at(uv: vec2f) -> f32 {
-  let fade = bacilli_fade();
+// Fond noir : densité de la carte (pas d'une cellule) et des bâtonnets (pas fin), séparément.
+fn map_density_at(uv: vec2f, fade: f32) -> f32 {
   if (fade <= 0.0) {
     return density_map_at(uv, true);
   }
-  let rods = density_map_at(uv, false)
-    + amount(textureSampleLevel(bacilli, clamp_samp, box_to_view(uv), 0.0).rgb) * BACT_DENSITY;
   if (fade >= 1.0) {
-    return rods;
+    return density_map_at(uv, false);
   }
-  return mix(density_map_at(uv, true), rods, fade);
+  return mix(density_map_at(uv, true), density_map_at(uv, false), fade);
+}
+
+fn rods_density_at(uv: vec2f) -> f32 {
+  return amount(textureSampleLevel(bacilli, clamp_samp, box_to_view(uv), 0.0).rgb) * BACT_DENSITY;
+}
+
+// Pas du gradient des bâtonnets, en unités de boîte : 0,15 cellule (l'épaisseur d'une membrane), au moins
+// un pixel. Au pas d'une cellule, un bâtonnet large d'une cellule donnerait deux silhouettes décalées.
+const ROD_EDGE_CELLS: f32 = 0.15;
+fn rod_step() -> f32 {
+  let pixel = world.aspect_x / (world.view_zoom * world.screen_w);
+  return max(pixel, ROD_EDGE_CELLS / f32(textureDimensions(state).x));
 }
 
 fn palette(t: f32) -> vec3f {
@@ -168,8 +176,15 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
       color = max(PHASE_GRAY + shift, vec3f(0.0));
     }
     case 2u: { // fond noir
-      let gx = (density_at(suv + vec2f(texel, 0.0)) - density_at(suv - vec2f(texel, 0.0))) * 0.5;
-      let gy = (density_at(suv + vec2f(0.0, texel)) - density_at(suv - vec2f(0.0, texel))) * 0.5;
+      // Même formule que optics.rs ; les bâtonnets, s'ils sont visibles, au pas fin (`rod_step`).
+      let fade = bacilli_fade();
+      var gx = (map_density_at(suv + vec2f(texel, 0.0), fade) - map_density_at(suv - vec2f(texel, 0.0), fade)) * 0.5;
+      var gy = (map_density_at(suv + vec2f(0.0, texel), fade) - map_density_at(suv - vec2f(0.0, texel), fade)) * 0.5;
+      if (fade > 0.0) {
+        let h = rod_step();
+        gx += fade * (rods_density_at(suv + vec2f(h, 0.0)) - rods_density_at(suv - vec2f(h, 0.0))) * 0.5;
+        gy += fade * (rods_density_at(suv + vec2f(0.0, h)) - rods_density_at(suv - vec2f(0.0, h))) * 0.5;
+      }
       color = DARK_COLOR * (sqrt(gx * gx + gy * gy) * DARK_K);
     }
     case 3u: { // fluorescence

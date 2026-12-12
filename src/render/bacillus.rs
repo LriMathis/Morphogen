@@ -11,6 +11,10 @@ pub const HALF_LEN_GROWTH: f32 = 1.0;
 /// Avancement vers la division (énergie / seuil) où l'allongement commence, et où l'étranglement commence.
 pub const GROWTH_START: f32 = 0.4;
 pub const PINCH_START: f32 = 0.8;
+// Recopiée dans bacilli_cull.wgsl ; ici, vérifiée par `cargo test` seulement.
+#[cfg_attr(not(test), allow(dead_code))]
+/// Demi-étendue maximale d'un quad hors marge d'un pixel (marge du tri, `MAX_HALF_EXTENT` de bacilli_cull.wgsl).
+pub const MAX_HALF_EXTENT: f32 = HALF_LEN_MIN + HALF_LEN_GROWTH + RADIUS;
 /// Rayon restant au milieu à l'étranglement maximal, en fraction du rayon.
 pub const PINCH_DEPTH: f32 = 0.9;
 /// Largeur de l'étranglement le long de l'axe.
@@ -175,6 +179,14 @@ mod tests {
         }
         // Le bord est anticrénelé : à mi-pixel, la couverture vaut la moitié.
         assert!(intensity(0.0, px) > 0.0 && intensity(0.0, px) < CYTOPLASM + RIM_GAIN);
+    }
+
+    #[test]
+    fn marge_du_tri_couvre_le_plus_long_quad() {
+        let px = 0.7;
+        let e = extent(&shape(10.0, 1.0), px);
+        assert!(e[0] <= MAX_HALF_EXTENT + px && e[1] <= MAX_HALF_EXTENT + px);
+        assert_eq!(MAX_HALF_EXTENT, 2.0); // = bacilli_cull.wgsl
     }
 
     #[test]

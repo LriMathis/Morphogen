@@ -24,8 +24,9 @@ struct DrawArgs {
 @group(0) @binding(5) var<storage, read_write> draw: DrawArgs;
 
 override SIM_SIZE: f32 = 1024.0;
-// Marge du champ : plus que la demi-longueur maximale d'un bacille (rayon compris).
-const MARGIN_CELLS: f32 = 3.0;
+// Marge du champ = demi-étendue maximale d'un quad (bacillus::extent) : demi-segment maximal, rayon et
+// marge d'un pixel (HALF_LEN_MIN + HALF_LEN_GROWTH + RADIUS de bacillus.rs).
+const MAX_HALF_EXTENT: f32 = 2.0;
 
 @compute @workgroup_size(1)
 fn cull_reset() {
@@ -43,7 +44,8 @@ fn cull(@builtin(global_invocation_id) gid: vec3u) {
   }
   let p = state[i].xy / SIM_SIZE;
   let half = 0.5 * vec2f(world.aspect_x, world.aspect_y) / world.view_zoom;
-  if (any(abs(p - vec2f(world.view_x, world.view_y)) > half + MARGIN_CELLS / SIM_SIZE)) {
+  let pixel = SIM_SIZE / (min(world.screen_w, world.screen_h) * world.view_zoom); // = pixel_cells
+  if (any(abs(p - vec2f(world.view_x, world.view_y)) > half + (MAX_HALF_EXTENT + pixel) / SIM_SIZE)) {
     return;
   }
   visible[atomicAdd(&draw.instance_count, 1u)] = i;

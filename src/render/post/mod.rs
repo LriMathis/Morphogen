@@ -392,7 +392,9 @@ impl Microscope {
         let draw_args = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("bacilli-draw-args"),
             size: 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::INDIRECT
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let cull_storage = |binding, read_only| wgpu::BindGroupLayoutEntry {
@@ -662,6 +664,11 @@ impl Microscope {
     /// Niveau 0 de la chaîne de bloom (demi-résolution), après remontée.
     pub fn bloom_level0(&self) -> &wgpu::Texture {
         &self.sized.bloom0
+    }
+
+    /// Arguments du dessin indirect des bâtonnets, écrits par le tri (relus par le self-test).
+    pub fn bacilli_draw_args(&self) -> &wgpu::Buffer {
+        &self.draw_args
     }
 
     /// Texture des bâtonnets (relue par le self-test).
