@@ -120,7 +120,9 @@ pub fn nutrient_tick(e: &mut [f32], consumed: &[u32], scale: f32) {
 /// Sécrétion des tissus, dans la même passe que `nutrient_tick` et après elle : le B sécrété pendant le tick
 /// (virgule fixe `scale`) est ajouté d'un coup (une fois par tick, pour survivre au f16).
 pub fn secrete_tick(b: &mut [f32], secreted: &[u32], scale: f32) {
-    let _ = (b, secreted, scale);
+    for (v, &s) in b.iter_mut().zip(secreted) {
+        *v += s as f32 / scale;
+    }
 }
 
 /// Couplage inverse : les traces de Physarum nourrissent B après le pas (même ordre que medium.wgsl).

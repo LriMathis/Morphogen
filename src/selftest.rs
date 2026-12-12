@@ -22,10 +22,13 @@ use crate::gpu::context::{Gpu, create_instance};
 use crate::gpu::profiler::Profiler;
 use crate::render::bacillus;
 use crate::render::post::{Bacilli, Microscope, Sources, optics};
-use crate::selftest_tissue::{MIN_PUSHED, REPULSION_COUNT, TOLERANCE_PUSH, compare_repulsion};
+use crate::selftest_tissue::{
+    MIN_PUSHED, REPULSION_COUNT, TISSUE_TEST_COUNT, TOLERANCE_PUSH, TOLERANCE_TISSUE,
+    compare_repulsion, compare_tissue_birth, compare_tissue_tick,
+};
 use crate::sim::medium::gpu::{InitMode, Medium};
 use crate::sim::medium::gray_scott::{
-    Fields, FieldsMut, apply_brush, feed_trail, nutrient_tick, step_full,
+    Fields, FieldsMut, apply_brush, feed_trail, nutrient_tick, secrete_tick, step_full,
 };
 use crate::sim::medium::patterns::{
     CHEM_INIT_MODE, MIN_ALIVE_B, SELF_TEST_SIZE, SELF_TEST_STEPS, self_test_chem_pattern,
@@ -40,6 +43,7 @@ use crate::sim::microbes::bacteria_gpu::Bacteria;
 use crate::sim::microbes::physarum::{
     JONES, cell, diffuse_decay, in_seed_range, perceived, rand01, step_agent, to_fixed, wrap,
 };
+use crate::sim::tissue::model::SECRETE_SCALE;
 use crate::sim::world::{BrushMode, World};
 use crate::ui::brush::contain_aspect;
 use crate::ui::panel::Settings;
@@ -195,7 +199,7 @@ fn run_inner() -> Result<bool, String> {
     )?;
     let eaten_ok = eaten.max_error < TOLERANCE_F32;
     println!(
-        "[{}] nutriment consommé par les bactéries (f32, {FEED_STEPS} pas) : écart max {:.3e} (tolérance {TOLERANCE_F32:.0e})",
+        "[{}] nutriment consommé par les bactéries et B sécrété par les tissus (f32, {FEED_STEPS} pas) : écart max {:.3e} (tolérance {TOLERANCE_F32:.0e})",
         verdict(eaten_ok),
         eaten.max_error,
     );
@@ -424,7 +428,46 @@ fn run_inner() -> Result<bool, String> {
         repulsion.pushed,
     );
 
+    let tissue = compare_tissue_tick(&gpu)?;
+    let tissue_ok = tissue.max_error < TOLERANCE_TISSUE
+        && tissue.mismatches == 0
+        && tissue.secreted_mismatches == 0
+        && tissue.deaths > 0
+        && tissue.divisions > 0
+        && tissue.kinds.iter().skip(1).all(|&k| k > 0);
+    println!(
+        "[{}] tissus, un tick ({TISSUE_TEST_COUNT} cellules, 3 organismes) : écart max position/rayon/énergie/signal \
+         {:.2e} (tolérance {TOLERANCE_TISSUE:.0e}), {} issue(s), type(s) ou aléa(s) différent(s), {} morte(s), {} \
+         division(s), types souche/bord/tige/cœur {:?}, {} texel(s) de sécrétion différent(s)",
+        verdict(tissue_ok),
+        tissue.max_error,
+        tissue.mismatches,
+        tissue.deaths,
+        tissue.divisions,
+        tissue.kinds,
+        tissue.secreted_mismatches,
+    );
+    let tissue_birth = compare_tissue_birth(&gpu)?;
+    let tissue_birth_ok =
+        tissue_birth.max_error < TOLERANCE_TISSUE && tissue_birth.exact_mismatches.is_empty();
+    println!(
+        "[{}] tissus, division perpendiculaire au gradient de A et cellule souche : écart max {:.2e} (tolérance \
+         {TOLERANCE_TISSUE:.0e}){}",
+        verdict(tissue_birth_ok),
+        tissue_birth.max_error,
+        if tissue_birth.exact_mismatches.is_empty() {
+            ", types, organismes et aléas identiques".to_string()
+        } else {
+            format!(
+                ", DIFFÉRENT : {}",
+                tissue_birth.exact_mismatches.join(" ; ")
+            )
+        },
+    );
+
     let passed = bacilli_ok
+        && tissue_ok
+        && tissue_birth_ok
         && repulsion_ok
         && tick_ok
         && birth_ok
@@ -621,6 +664,14 @@ fn compare(
     };
     gpu.queue
         .write_buffer(&trail.consumed, 0, bytemuck::cast_slice(&consumed));
+    // B sécrété par des tissus fictifs (même cas que la consommation) : ajouté à B une fois par tick.
+    let secreted: Vec<u32> = if consumption {
+        noise(n * n, 43, 3000.0).iter().map(|v| *v as u32).collect()
+    } else {
+        vec![0; n * n]
+    };
+    gpu.queue
+        .write_buffer(&trail.secreted, 0, bytemuck::cast_slice(&secreted));
     let mut medium = Medium::with_format(&gpu.device, size, format, &world, &trail);
 
     let bytes_per_row = size * texel_bytes;
@@ -662,6 +713,7 @@ fn compare(
     // Passe nutriment du tick (`Medium::encode` la lance avant les sous-pas) : consommation et décroissance.
     if steps > 0 {
         nutrient_tick(&mut r, &consumed, CONSUME_SCALE);
+        secrete_tick(&mut b, &secreted, SECRETE_SCALE);
     }
     let [mut na, mut nb, mut nr, mut ng] = [0; 4].map(|_| vec![0.0; n * n]);
     for _ in 0..steps {

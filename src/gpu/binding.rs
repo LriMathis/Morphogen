@@ -18,9 +18,24 @@ pub fn storage(
     }
 }
 
+/// Entrée de layout pour une texture 2D flottante non filtrée (lecture par `textureLoad`).
+pub fn texture(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
 /// Une ressource d'un bind group.
 pub enum Res<'a> {
     Buffer(&'a wgpu::Buffer),
+    View(&'a wgpu::TextureView),
 }
 
 pub fn group(
@@ -35,6 +50,7 @@ pub fn group(
             binding: *binding,
             resource: match res {
                 Res::Buffer(b) => b.as_entire_binding(),
+                Res::View(v) => wgpu::BindingResource::TextureView(v),
             },
         })
         .collect();

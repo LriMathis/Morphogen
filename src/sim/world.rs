@@ -3,6 +3,7 @@
 
 use super::medium::gray_scott::Params;
 use super::microbes::physarum::AgentParams;
+use super::tissue::model::TissueParams;
 
 /// Source WGSL de la structure, à préfixer aux shaders qui lisent `world`.
 pub const WORLD_WGSL: &str = include_str!("world.wgsl");
@@ -110,6 +111,16 @@ impl WorldParams {
         self.da = p.da;
         self.db = p.db;
         self.dt = p.dt;
+    }
+
+    pub fn set_tissue(&mut self, p: &TissueParams) {
+        self.tissue_stiffness = p.stiffness;
+        self.tissue_adhesion = p.adhesion;
+        self.tissue_growth = p.growth;
+        self.tissue_secretion = p.secretion;
+        self.tissue_low = p.low;
+        self.tissue_high = p.high;
+        self.tissue_upkeep = p.upkeep;
     }
 
     pub fn set_agents(&mut self, p: &AgentParams) {

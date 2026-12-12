@@ -98,6 +98,7 @@ impl Medium {
                     },
                     count: None,
                 },
+                crate::gpu::binding::storage(5, wgpu::ShaderStages::COMPUTE, true),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -166,6 +167,10 @@ impl Medium {
                     wgpu::BindGroupEntry {
                         binding: 4,
                         resource: trail.consumed.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: trail.secreted.as_entire_binding(),
                     },
                 ],
             })

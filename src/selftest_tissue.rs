@@ -5,11 +5,19 @@ use crate::gpu::context::Gpu;
 use crate::selftest::{noise, read_buffer};
 use crate::sim::grid::{INVALID, Spec, build};
 use crate::sim::medium::gpu::Medium;
-use crate::sim::medium::patterns::{CHEM_INIT_MODE, SELF_TEST_SIZE, self_test_params};
+use crate::sim::medium::patterns::{
+    CHEM_INIT_MODE, SELF_TEST_SIZE, self_test_chem_pattern, self_test_params,
+};
 use crate::sim::microbes::agents::Trail;
 use crate::sim::microbes::bacteria::{Bacterium, GRID_CASE, capsule, total_push};
 use crate::sim::microbes::bacteria_gpu::Bacteria;
-use crate::sim::microbes::physarum::rand01;
+use crate::sim::microbes::physarum::{cell, rand01, wrap};
+use crate::sim::tissue::gpu::{FREE, Tissue};
+use crate::sim::tissue::model::{
+    Cell, DIVIDE_RADIUS, Fate as TissueFate, GRID_CASE as TISSUE_GRID_CASE, KINDS, Motion, STEM,
+    TissueParams, divide as tissue_divide, motion, sample as tissue_sample, secretion_fixed, stem,
+    stem_rng, step_cell,
+};
 use crate::sim::world::World;
 
 /// Répulsion : écart toléré sur la poussée (au plus MAX_PUSH = 0.5). L'ordre de sommation des voisins dépend
@@ -144,6 +152,260 @@ pub fn compare_repulsion(gpu: &Gpu) -> Result<RepulsionOutcome, String> {
             .push_error
             .max((g[0] - p[0]).abs())
             .max((g[1] - p[1]).abs());
+    }
+    Ok(outcome)
+}
+
+/// Tissus : écart toléré sur la position, le rayon, l'énergie et le signal (f32, `cos`/`sin`, ordre des
+/// sommes de forces qui dépend des atomiques de la grille).
+pub const TOLERANCE_TISSUE: f32 = 1e-4;
+pub const TISSUE_TEST_COUNT: usize = 3000;
+const TISSUE_SUBSTEPS: u32 = 4;
+
+fn tissue_world(gpu: &Gpu) -> World {
+    let mut world = World::new(&gpu.device);
+    {
+        let w = world.edit();
+        w.set_medium(&self_test_params());
+        w.init_mode = CHEM_INIT_MODE;
+        w.substeps = TISSUE_SUBSTEPS;
+        w.set_tissue(&TissueParams::default());
+    }
+    world
+}
+
+pub struct TissueTickOutcome {
+    pub max_error: f32,
+    /// Issues, types, organismes ou états aléatoires différents.
+    pub mismatches: usize,
+    pub deaths: usize,
+    pub divisions: usize,
+    pub kinds: [usize; KINDS],
+    /// Cellules (texels) dont la sécrétion diffère.
+    pub secreted_mismatches: usize,
+}
+
+/// 3000 cellules (3 organismes, 4 types, rayons jusqu'au seuil de division, énergies jusqu'à l'épuisement)
+/// sur le motif de chimie (gradient de A au bord du carré, toxine) : clés, grille, mouvements et mise à jour
+/// d'un tick, contre `motion` et `step_cell`, et la sécrétion contre `secretion_fixed`.
+pub fn compare_tissue_tick(gpu: &Gpu) -> Result<TissueTickOutcome, String> {
+    let n = SELF_TEST_SIZE;
+    let size = n as u32;
+    let s = size as f32;
+    let world = tissue_world(gpu);
+    world_upload(gpu, world, |world, trail, medium| {
+        let mut tissue = Tissue::new(&gpu.device, world, &medium, trail);
+        let count = TISSUE_TEST_COUNT;
+        let xs = noise(count, 51, s);
+        let ys = noise(count, 52, s);
+        let radii = noise(count, 53, 1.2);
+        let energies = noise(count, 54, 1.0);
+        let signals = noise(count, 55, 0.04);
+        let cells: Vec<Cell> = (0..count)
+            .map(|i| Cell {
+                pos: [xs[i], ys[i]],
+                radius: 1.9 + radii[i],
+                energy: energies[i] * energies[i],
+                kind: (i % KINDS) as u32,
+                organism: 1 + (i % 3) as u32,
+                signal: signals[i],
+            })
+            .collect();
+        let rngs: Vec<u32> = (0..count as u32)
+            .map(|i| i.wrapping_mul(2_654_435_761) ^ 99)
+            .collect();
+        tissue.upload(&gpu.queue, &cells, &rngs);
+
+        let mut medium = medium;
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        trail.clear_tissue(&mut encoder);
+        medium.encode(&mut encoder, 0, None); // motif de chimie
+        tissue.encode_update_only(&mut encoder, medium.current);
+        gpu.queue.submit([encoder.finish()]);
+
+        let body = read_buffer(gpu, &tissue.body)?;
+        let body: &[[f32; 4]] = bytemuck::cast_slice(&body);
+        let info = read_buffer(gpu, &tissue.info)?;
+        let info: &[[u32; 4]] = bytemuck::cast_slice(&info);
+        let counters = read_buffer(gpu, &tissue.counters)?;
+        let counters: &[u32] = bytemuck::cast_slice(&counters);
+        let divide = read_buffer(gpu, &tissue.divide_list)?;
+        let divide: &[u32] = bytemuck::cast_slice(&divide);
+        let divided: std::collections::HashSet<u32> =
+            divide[..counters[2] as usize].iter().copied().collect();
+        let secreted_gpu = read_buffer(gpu, &trail.secreted)?;
+        let secreted_gpu: &[u32] = bytemuck::cast_slice(&secreted_gpu);
+
+        let [a, b, _, g] = self_test_chem_pattern(n);
+        let p = TissueParams::default();
+        let spec = Spec::new(size, TISSUE_GRID_CASE);
+        let keys: Vec<u32> = cells.iter().map(|c| spec.key(c.pos)).collect();
+        let grid = build(&keys, spec.cases());
+        let mut secreted = vec![0u32; n * n];
+        let mut outcome = TissueTickOutcome {
+            max_error: 0.0,
+            mismatches: 0,
+            deaths: 0,
+            divisions: 0,
+            kinds: [0; KINDS],
+            secreted_mismatches: 0,
+        };
+        let torus = |x: f32, y: f32| {
+            let d = wrap(x - y, s);
+            d.min(s - d)
+        };
+        for (i, c) in cells.iter().enumerate() {
+            let m = motion(i, &cells, &keys, &grid, &spec, &p);
+            let mut rng = rngs[i];
+            let sample = tissue_sample(&a, &b, &g, size, c.pos);
+            let (next, fate, amount) = step_cell(c, &m, &sample, &p, size, &mut rng);
+            let gpu_fate = if info[i][0] == FREE {
+                TissueFate::Die
+            } else if divided.contains(&(i as u32)) {
+                TissueFate::Divide
+            } else {
+                TissueFate::Live
+            };
+            match fate {
+                TissueFate::Die => outcome.deaths += 1,
+                TissueFate::Divide => outcome.divisions += 1,
+                TissueFate::Live => {}
+            }
+            if gpu_fate != fate || info[i][2] != rng {
+                outcome.mismatches += 1;
+                continue;
+            }
+            if fate == TissueFate::Die {
+                continue;
+            }
+            let (cx, cy) = cell(next.pos[0], next.pos[1], size);
+            secreted[(cy * size + cx) as usize] += secretion_fixed(amount * TISSUE_SUBSTEPS as f32);
+            outcome.kinds[next.kind as usize] += 1;
+            if info[i][0] != next.kind || info[i][1] != next.organism {
+                outcome.mismatches += 1;
+            }
+            let gb = body[i];
+            outcome.max_error = outcome
+                .max_error
+                .max(torus(gb[0], next.pos[0]))
+                .max(torus(gb[1], next.pos[1]))
+                .max((gb[2] - next.radius).abs())
+                .max((gb[3] - next.energy).abs())
+                .max((f32::from_bits(info[i][3]) - next.signal).abs());
+        }
+        outcome.secreted_mismatches = secreted
+            .iter()
+            .zip(secreted_gpu)
+            .filter(|(c, g)| c != g)
+            .count();
+        Ok(outcome)
+    })
+}
+
+/// Crée les traces et le milieu (motif de chimie, Rgba16Float : ses valeurs y sont exactes) pour `world`.
+fn world_upload<T>(
+    gpu: &Gpu,
+    mut world: World,
+    f: impl FnOnce(&World, &Trail, Medium) -> Result<T, String>,
+) -> Result<T, String> {
+    let size = SELF_TEST_SIZE as u32;
+    world.upload(&gpu.queue);
+    let trail = Trail::new(&gpu.device, size);
+    let medium = Medium::new(&gpu.device, size, &world, &trail);
+    f(&world, &trail, medium)
+}
+
+pub struct TissueBirthOutcome {
+    pub max_error: f32,
+    pub exact_mismatches: Vec<String>,
+}
+
+/// Division d'une cellule souche unique (la fille prend l'emplacement 1) contre `step_cell` puis `divide`, et
+/// une cellule souche posée au pinceau (emplacement 0) contre `stem` et `stem_rng`.
+pub fn compare_tissue_birth(gpu: &Gpu) -> Result<TissueBirthOutcome, String> {
+    let size = SELF_TEST_SIZE as u32;
+    let s = size as f32;
+    let mut outcome = TissueBirthOutcome {
+        max_error: 0.0,
+        exact_mismatches: Vec::new(),
+    };
+    let torus = |x: f32, y: f32| {
+        let d = wrap(x - y, s);
+        d.min(s - d)
+    };
+    let brush = [100.0, 30.0];
+    let organism = 7;
+    for case in ["division", "souche"] {
+        let mut world = tissue_world(gpu);
+        if case == "souche" {
+            let w = world.edit();
+            w.tissue_seed = 1;
+            w.tissue_organism = organism;
+            [w.brush_x, w.brush_y] = brush;
+        }
+        // Au bord du carré du motif : gradient de A non nul, axe de division imposé par lui.
+        let parent = Cell {
+            pos: [58.5, 64.5],
+            radius: DIVIDE_RADIUS,
+            energy: 0.9,
+            kind: STEM,
+            organism: 3,
+            signal: 0.03,
+        };
+        let parent_rng = 4242;
+        let result = world_upload(gpu, world, |world, trail, mut medium| {
+            let mut tissue = Tissue::new(&gpu.device, world, &medium, trail);
+            if case == "division" {
+                tissue.upload(&gpu.queue, &[parent], &[parent_rng]);
+            } else {
+                tissue.upload(&gpu.queue, &[], &[]);
+            }
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            medium.encode(&mut encoder, 0, None);
+            tissue.encode(&mut encoder, medium.current, None);
+            gpu.queue.submit([encoder.finish()]);
+            let body = read_buffer(gpu, &tissue.body)?;
+            let info = read_buffer(gpu, &tissue.info)?;
+            Ok((body, info))
+        })?;
+        let body: &[[f32; 4]] = bytemuck::cast_slice(&result.0);
+        let info: &[[u32; 4]] = bytemuck::cast_slice(&result.1);
+        let mut check = |label: &str, slot: usize, c: &Cell, rng: u32| {
+            let gb = body[slot];
+            outcome.max_error = outcome
+                .max_error
+                .max(torus(gb[0], c.pos[0]))
+                .max(torus(gb[1], c.pos[1]))
+                .max((gb[2] - c.radius).abs())
+                .max((gb[3] - c.energy).abs())
+                .max((f32::from_bits(info[slot][3]) - c.signal).abs());
+            let expected = [c.kind, c.organism, rng];
+            if info[slot][..3] != expected {
+                outcome.exact_mismatches.push(format!(
+                    "{label} : GPU {:?}, CPU {expected:?}",
+                    &info[slot][..3]
+                ));
+            }
+        };
+        if case == "division" {
+            let [a, b, _, g] = self_test_chem_pattern(SELF_TEST_SIZE);
+            let p = TissueParams::default();
+            let mut rng = parent_rng;
+            let before = tissue_sample(&a, &b, &g, size, parent.pos);
+            let (next, fate, _) = step_cell(&parent, &Motion::REST, &before, &p, size, &mut rng);
+            if fate != TissueFate::Divide {
+                return Err(format!("cas de division mal construit : issue {fate:?}"));
+            }
+            let after = tissue_sample(&a, &b, &g, size, next.pos);
+            if after.grad_a == [0.0, 0.0] {
+                return Err("cas de division sans gradient de A".to_string());
+            }
+            let (p0, child, child_rng, p_rng) = tissue_divide(&next, &after, &p, size, rng);
+            check("mère", 0, &p0, p_rng);
+            check("fille", 1, &child, child_rng);
+        } else {
+            check("souche", 0, &stem(brush, organism), stem_rng(organism, 0));
+        }
     }
     Ok(outcome)
 }
