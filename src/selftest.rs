@@ -1512,7 +1512,8 @@ fn compare_bacteria_tick(gpu: &Gpu) -> Result<BacteriaTickOutcome, String> {
         let (cx, cy) = cell(b.pos[0], b.pos[1], size);
         let c = (cy * size + cx) as usize;
         let mut rng = rngs[i];
-        let (next, fate, eaten) = step_bacterium(b, r[c], g[c], &params, size, &mut rng);
+        let (next, fate, eaten) =
+            step_bacterium(b, [0.0, 0.0], r[c], g[c], &params, size, &mut rng);
         outcome.consumed_cpu += u64::from((eaten * CONSUME_SCALE + 0.5) as u32);
         let gpu_fate = if genes[i][3] == 0 {
             Fate::Die
@@ -1713,7 +1714,8 @@ fn compare_bacteria_birth(gpu: &Gpu) -> Result<BirthOutcome, String> {
             let (cx, cy) = cell(parent.pos[0], parent.pos[1], size);
             let c = (cy * size + cx) as usize;
             let mut rng = parent_rng;
-            let (next, fate, _) = step_bacterium(&parent, r[c], g[c], &params, size, &mut rng);
+            let (next, fate, _) =
+                step_bacterium(&parent, [0.0, 0.0], r[c], g[c], &params, size, &mut rng);
             if fate != Fate::Divide {
                 return Err(format!("cas de division mal construit : issue {fate:?}"));
             }

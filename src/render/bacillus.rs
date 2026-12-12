@@ -3,14 +3,10 @@
 
 pub type Rgb = [f32; 3];
 
-/// Rayon du bâtonnet.
-pub const RADIUS: f32 = 0.5;
-/// Demi-segment (hors calottes) d'une bactérie qui vient de naître, et son allongement maximal.
-pub const HALF_LEN_MIN: f32 = 0.5;
-pub const HALF_LEN_GROWTH: f32 = 1.0;
-/// Avancement vers la division (énergie / seuil) où l'allongement commence, et où l'étranglement commence.
-pub const GROWTH_START: f32 = 0.4;
-pub const PINCH_START: f32 = 0.8;
+// La forme (rayon, allongement, étranglement) est celle de la physique des bactéries : la répulsion
+// (étape 6) utilise exactement la capsule dessinée.
+pub use crate::sim::microbes::bacteria::{HALF_LEN_GROWTH, HALF_LEN_MIN, RADIUS, Shape, shape};
+
 // Recopiée dans bacilli_cull.wgsl ; ici, vérifiée par `cargo test` seulement.
 #[cfg_attr(not(test), allow(dead_code))]
 /// Demi-étendue maximale d'un quad hors marge d'un pixel (marge du tri, `MAX_HALF_EXTENT` de bacilli_cull.wgsl).
@@ -23,26 +19,6 @@ pub const PINCH_WIDTH: f32 = 0.35;
 pub const MEMBRANE: f32 = 0.12;
 pub const CYTOPLASM: f32 = 0.7;
 pub const RIM_GAIN: f32 = 0.6;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Shape {
-    /// Demi-longueur du segment central (la longueur totale vaut `2 x (half_len + radius)`).
-    pub half_len: f32,
-    pub radius: f32,
-    /// Étranglement de 0 (aucun) à 1 (au plus fort, juste avant la division).
-    pub pinch: f32,
-}
-
-/// Forme selon l'énergie et le seuil de division du génome.
-pub fn shape(energy: f32, division: f32) -> Shape {
-    let progress = (energy / division.max(1e-6)).clamp(0.0, 1.0);
-    let growth = ((progress - GROWTH_START) / (1.0 - GROWTH_START)).clamp(0.0, 1.0);
-    Shape {
-        half_len: HALF_LEN_MIN + HALF_LEN_GROWTH * growth,
-        radius: RADIUS,
-        pinch: ((progress - PINCH_START) / (1.0 - PINCH_START)).clamp(0.0, 1.0),
-    }
-}
 
 /// Point `p` dans le repère du bacille : x le long de l'axe (cap `angle`), y en travers.
 pub fn to_local(p: [f32; 2], center: [f32; 2], angle: f32) -> [f32; 2] {
