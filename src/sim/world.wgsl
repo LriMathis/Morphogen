@@ -45,6 +45,11 @@ struct World {
   bact_seed_salt: u32,
   bact_mutation: f32,
   bact_move_cost: f32,
+  // vue
+  view_x: f32,
+  view_y: f32,
+  view_zoom: f32,
+  bacilli_zoom: f32,
 };
 
 @group(0) @binding(0) var<uniform> world: World;

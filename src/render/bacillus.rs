@@ -30,8 +30,14 @@ pub struct Shape {
 }
 
 /// Forme selon l'énergie et le seuil de division du génome.
-pub fn shape(_energy: f32, _division: f32) -> Shape {
-    todo!()
+pub fn shape(energy: f32, division: f32) -> Shape {
+    let progress = (energy / division.max(1e-6)).clamp(0.0, 1.0);
+    let growth = ((progress - GROWTH_START) / (1.0 - GROWTH_START)).clamp(0.0, 1.0);
+    Shape {
+        half_len: HALF_LEN_MIN + HALF_LEN_GROWTH * growth,
+        radius: RADIUS,
+        pinch: ((progress - PINCH_START) / (1.0 - PINCH_START)).clamp(0.0, 1.0),
+    }
 }
 
 /// Point `p` dans le repère du bacille : x le long de l'axe (cap `angle`), y en travers.
@@ -42,18 +48,36 @@ pub fn to_local(p: [f32; 2], center: [f32; 2], angle: f32) -> [f32; 2] {
 }
 
 /// Distance signée (négative dedans) au bacille, dans son repère.
-pub fn sdf(_local: [f32; 2], _s: &Shape) -> f32 {
-    todo!()
+/// L'étranglement n'est pas une distance exacte (il épaissit la distance près du milieu), ce qui suffit à
+/// la couverture d'un pixel.
+pub fn sdf(local: [f32; 2], s: &Shape) -> f32 {
+    let x = local[0].abs() - s.half_len;
+    let along = x.max(0.0);
+    let capsule = (along * along + local[1] * local[1]).sqrt() - s.radius;
+    let w = local[0] / PINCH_WIDTH;
+    capsule + s.pinch * PINCH_DEPTH * s.radius * (-w * w).exp()
 }
 
+// Reproduit dans `vs_bacilli` ; ici, vérifié par `cargo test` seulement.
+#[cfg_attr(not(test), allow(dead_code))]
 /// Demi-étendue du quad qui couvre le bacille avec une marge d'un pixel (`pixel` en cellules).
 pub fn extent(s: &Shape, pixel: f32) -> [f32; 2] {
     [s.half_len + s.radius + pixel, s.radius + pixel]
 }
 
 /// Intensité d'un pixel à la distance `d` : couverture lissée sur un pixel, cytoplasme, membrane plus dense.
-pub fn intensity(_d: f32, _pixel: f32) -> f32 {
-    todo!()
+pub fn intensity(d: f32, pixel: f32) -> f32 {
+    let coverage = (0.5 - d / pixel.max(1e-6)).clamp(0.0, 1.0);
+    if coverage <= 0.0 {
+        return 0.0;
+    }
+    let rim = 1.0 - smoothstep(0.0, MEMBRANE, -d);
+    coverage * (CYTOPLASM + RIM_GAIN * rim)
+}
+
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Teinte de lignée (= `hue_rgb` de bacteria.wgsl) : saturée à 90 %.

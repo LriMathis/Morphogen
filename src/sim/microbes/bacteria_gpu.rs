@@ -214,6 +214,12 @@ impl Bacteria {
         }
     }
 
+    /// Arguments du dispatch indirect de la mise à jour (groupes de 256 jusqu'à `high_water`), écrits par
+    /// le GPU à la fin de chaque tick : la passe de tri des bâtonnets les réutilise.
+    pub fn update_args(&self) -> &wgpu::Buffer {
+        &self.args
+    }
+
     /// Vide la population au prochain `encode`.
     pub fn reset(&mut self) {
         self.pending_reset = true;

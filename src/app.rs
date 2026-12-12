@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
@@ -13,7 +13,7 @@ use crate::experiment::capture::Capture;
 use crate::experiment::{apply_settings, preset};
 use crate::gpu::context::{Gpu, create_instance};
 use crate::gpu::profiler::{Pass, Profiler};
-use crate::render::post::Microscope;
+use crate::render::post::{Bacilli, Microscope, Sources};
 use crate::sim::clock::FixedClock;
 use crate::sim::medium::gpu::{InitMode, Medium};
 use crate::sim::microbes::agents::{Agents, Trail};
@@ -21,6 +21,7 @@ use crate::sim::microbes::bacteria_gpu::Bacteria;
 use crate::sim::world::{BrushMode, World, WorldParams};
 use crate::ui::brush::{Brush, contain_aspect};
 use crate::ui::panel::{self, ExperimentUi, Settings, Stats};
+use crate::ui::view::{self, View};
 
 const SIM_SIZE: u32 = 1024;
 /// Population fixe de Physarum (étape 2 : 1 M d'agents).
@@ -30,6 +31,10 @@ const SEED_PER_FRAME: u32 = 2048;
 /// Bactéries semées par frame sous le pinceau « bactéries ».
 const BACTERIA_SEED_PER_FRAME: u32 = 1024;
 const STATS_EVERY: u32 = 15;
+/// Facteur de zoom par cran de molette.
+const ZOOM_STEP: f32 = 1.25;
+/// Pixels de défilement fin (pavé tactile) qui valent un cran de molette.
+const PIXELS_PER_NOTCH: f32 = 40.0;
 
 pub fn run() -> Result<(), String> {
     let event_loop = EventLoop::new().map_err(|e| format!("boucle d'événements : {e}"))?;
@@ -90,6 +95,14 @@ struct State {
     settings: Settings,
     stats: Stats,
     brush: Brush,
+    /// Zoom et déplacement de l'observation (pas de la simulation).
+    view: View,
+    /// Dernière position du curseur, en pixels de fenêtre.
+    cursor: [f32; 2],
+    /// Glisser au clic droit en cours : la vue suit la souris.
+    panning: bool,
+    /// Maj enfoncée : la molette est réservée au plan focal (étape 8).
+    shift: bool,
     experiment: ExperimentUi,
     capture: Capture,
     /// Traces à effacer dans la prochaine frame encodée, que les agents tournent ou non.
@@ -172,9 +185,12 @@ impl State {
         let microscope = Microscope::new(
             &gpu.device,
             config.format,
-            &world,
-            &medium,
-            &trail,
+            Sources {
+                world: &world,
+                medium: &medium,
+                trail: &trail,
+                bacteria: &bacteria,
+            },
             config.width,
             config.height,
         );
@@ -204,6 +220,8 @@ impl State {
             gpu_compose_ms: f32::NAN,
             gpu_bloom_ms: f32::NAN,
             gpu_finish_ms: f32::NAN,
+            gpu_bacilli_ms: f32::NAN,
+            zoom: 1.0,
         };
         println!("Morphogen : {}", stats.adapter);
         window.request_redraw();
@@ -228,6 +246,10 @@ impl State {
             settings,
             stats,
             brush: Brush::default(),
+            view: View::default(),
+            cursor: [0.0, 0.0],
+            panning: false,
+            shift: false,
             capture: Capture::default(),
             clear_trail: false,
             clear_bacteria_maps: false,
@@ -262,6 +284,8 @@ impl State {
                     self.microscope
                         .resize(&self.gpu.device, size.width, size.height);
                     set_screen(self.world.edit(), size.width, size.height);
+                    // Le rapport d'aspect change ce que la vue couvre : on la garde dans la boîte.
+                    self.set_view(view::clamp_view(self.view, size.width, size.height));
                     self.window.request_redraw();
                 }
             }
@@ -286,7 +310,9 @@ impl State {
                     },
                 ..
             } if !response.consumed => {
-                if let Some(mode) = mode_for_key(code) {
+                if matches!(code, KeyCode::Digit0 | KeyCode::Numpad0) {
+                    self.set_view(View::default());
+                } else if let Some(mode) = mode_for_key(code) {
                     self.settings.mode = mode;
                     self.settings.raw = false;
                     apply_settings(self.world.edit(), &self.settings);
@@ -310,14 +336,50 @@ impl State {
                 ElementState::Released => self.brush.set_active(false),
                 _ => {}
             },
+            WindowEvent::MouseInput {
+                button: MouseButton::Right,
+                state,
+                ..
+            } => match state {
+                ElementState::Pressed
+                    if !response.consumed && !self.egui_ctx.egui_wants_pointer_input() =>
+                {
+                    self.panning = true
+                }
+                ElementState::Released => self.panning = false,
+                _ => {}
+            },
+            WindowEvent::ModifiersChanged(modifiers) => self.shift = modifiers.state().shift_key(),
+            WindowEvent::MouseWheel { delta, .. }
+                if !response.consumed
+                    && !self.egui_ctx.egui_wants_pointer_input()
+                    && !self.shift =>
+            {
+                let notches = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / PIXELS_PER_NOTCH,
+                };
+                let [px, py] = self.cursor;
+                let (w, h) = (self.config.width, self.config.height);
+                self.set_view(view::zoom_at(
+                    self.view,
+                    px,
+                    py,
+                    w,
+                    h,
+                    ZOOM_STEP.powf(notches),
+                ));
+            }
             WindowEvent::CursorMoved { position, .. } => {
-                self.brush.on_cursor(
-                    position.x as f32,
-                    position.y as f32,
-                    self.config.width,
-                    self.config.height,
-                    SIM_SIZE,
-                );
+                let p = [position.x as f32, position.y as f32];
+                let [dx, dy] = [p[0] - self.cursor[0], p[1] - self.cursor[1]];
+                self.cursor = p;
+                if self.panning {
+                    let (w, h) = (self.config.width, self.config.height);
+                    self.set_view(view::pan(self.view, dx, dy, w, h));
+                } else {
+                    self.update_brush();
+                }
             }
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
@@ -328,7 +390,8 @@ impl State {
             }
             // Bouton relâché hors de la fenêtre ou perte de focus : le pinceau ne doit pas rester actif.
             WindowEvent::Focused(false) | WindowEvent::CursorLeft { .. } => {
-                self.brush.set_active(false)
+                self.brush.set_active(false);
+                self.panning = false;
             }
             WindowEvent::RedrawRequested if !self.zero_size && !self.occluded => {
                 if self.gpu.is_lost() {
@@ -342,6 +405,28 @@ impl State {
             _ => {}
         }
         true
+    }
+
+    /// Nouvelle vue : uniform, et position du pinceau sous le curseur immobile.
+    fn set_view(&mut self, v: View) {
+        self.view = v;
+        let w = self.world.edit();
+        [w.view_x, w.view_y] = v.center;
+        w.view_zoom = v.zoom;
+        self.stats.zoom = v.zoom;
+        self.update_brush();
+    }
+
+    fn update_brush(&mut self) {
+        let [px, py] = self.cursor;
+        self.brush.on_cursor(
+            px,
+            py,
+            self.config.width,
+            self.config.height,
+            SIM_SIZE,
+            self.view,
+        );
     }
 
     /// Actions de la fenêtre Expérience. Les fichiers ne sont lus ou écrits qu'au clic, jamais par frame.
@@ -428,6 +513,9 @@ impl State {
             apply_settings(self.world.edit(), &self.settings);
         }
         self.handle_experiment(&mut actions);
+        if actions.reset_view {
+            self.set_view(View::default());
+        }
         // La graine est fixe : réinitialiser rejoue le même tirage ; seule « nouvelle graine » la change.
         if actions.reset || actions.agents_reset {
             let w = self.world.edit();
@@ -581,8 +669,21 @@ impl State {
             }
             self.medium.encode(&mut encoder, substeps, ts(Pass::Medium));
         }
-        self.microscope
-            .encode(&mut encoder, &target, self.medium.current, &self.profiler);
+        // Bâtonnets : seulement quand la composition les lit (zoom au-delà du début du fondu).
+        let bacilli = if self.view.zoom <= 0.5 * self.settings.bacilli_zoom {
+            Bacilli::Skip
+        } else if self.settings.bacteria_on {
+            Bacilli::Draw
+        } else {
+            Bacilli::Clear
+        };
+        self.microscope.encode(
+            &mut encoder,
+            &target,
+            self.medium.current,
+            bacilli,
+            &self.profiler,
+        );
         // Capture avant egui : l'image du microscope, sans le panneau.
         self.capture
             .encode(&self.gpu.device, &mut encoder, &frame.texture);
@@ -611,8 +712,13 @@ impl State {
                 .forget_lifetime();
             self.egui_renderer.render(&mut pass, &paint_jobs, &screen);
         }
-        self.profiler
-            .resolve(&mut encoder, substeps, agents_on, bacteria_on);
+        self.profiler.resolve(
+            &mut encoder,
+            substeps,
+            agents_on,
+            bacteria_on,
+            bacilli != Bacilli::Skip,
+        );
         self.bacteria.resolve(&mut encoder);
         // Un seul submit par frame (les tampons d'egui passent dans le même appel).
         self.gpu.queue.submit(
@@ -641,6 +747,7 @@ impl State {
             self.stats.gpu_compose_ms = self.profiler.compose_ms;
             self.stats.gpu_bloom_ms = self.profiler.bloom_ms;
             self.stats.gpu_finish_ms = self.profiler.finish_ms;
+            self.stats.gpu_bacilli_ms = self.profiler.bacilli_ms;
             self.frames = 0;
             self.frame_accum_ms = 0.0;
         }

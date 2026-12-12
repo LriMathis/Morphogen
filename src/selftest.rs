@@ -20,7 +20,8 @@
 use crate::experiment::{apply_settings, preset};
 use crate::gpu::context::{Gpu, create_instance};
 use crate::gpu::profiler::Profiler;
-use crate::render::post::{Microscope, optics};
+use crate::render::bacillus;
+use crate::render::post::{Bacilli, Microscope, Sources, optics};
 use crate::sim::medium::gpu::{InitMode, Medium};
 use crate::sim::medium::gray_scott::{
     Fields, FieldsMut, apply_brush, feed_trail, nutrient_tick, step_full,
@@ -31,7 +32,8 @@ use crate::sim::medium::patterns::{
 };
 use crate::sim::microbes::agents::{Agents, Trail};
 use crate::sim::microbes::bacteria::{
-    BacteriaParams, Bacterium, CAPACITY, CONSUME_SCALE, Fate, divide, seed, step_bacterium,
+    BacteriaParams, Bacterium, CAPACITY, CONSUME_SCALE, DEFAULT_GENOME, Fate, HUE, divide, gene,
+    seed, step_bacterium, traits, with_gene,
 };
 use crate::sim::microbes::bacteria_gpu::Bacteria;
 use crate::sim::microbes::physarum::{
@@ -39,6 +41,7 @@ use crate::sim::microbes::physarum::{
 };
 use crate::sim::world::{BrushMode, World};
 use crate::ui::panel::Settings;
+use crate::ui::view::{View, screen_to_sim};
 
 /// Parité de formule en f32 : 200 pas donnent environ 1.7e-6 sur la RTX 4070.
 pub const TOLERANCE_F32: f32 = 1e-4;
@@ -365,7 +368,18 @@ fn run_inner() -> Result<bool, String> {
         },
     );
 
-    let passed = tick_ok
+    let bacilli = compare_bacilli(&gpu)?;
+    let bacilli_ok = bacilli.max_error < TOLERANCE_BACILLI && bacilli.covered > MIN_BACILLI_PIXELS;
+    println!(
+        "[{}] bâtonnets (3 bactéries, zoom x{BACILLI_ZOOM}, vue décentrée) : écart max {:.3e} (tolérance \
+         {TOLERANCE_BACILLI:.0e}), {} pixels couverts (attendu plus de {MIN_BACILLI_PIXELS})",
+        verdict(bacilli_ok),
+        bacilli.max_error,
+        bacilli.covered,
+    );
+
+    let passed = bacilli_ok
+        && tick_ok
         && birth_ok
         && nutrient_ok
         && pool_ok
@@ -385,6 +399,103 @@ fn run_inner() -> Result<bool, String> {
         if passed { "RÉUSSI" } else { "ÉCHEC" }
     );
     Ok(passed)
+}
+
+/// Bâtonnets : écart toléré en unités de bactérie (arrondi f16 d'une intensité jusqu'à 1,3 et sommes de
+/// bactéries qui se chevauchent), et pixels couverts au minimum (sinon la comparaison ne vaut rien).
+const TOLERANCE_BACILLI: f32 = 1e-2;
+const MIN_BACILLI_PIXELS: usize = 2000;
+const BACILLI_ZOOM: f32 = 16.0;
+
+struct BacilliOutcome {
+    max_error: f32,
+    covered: usize,
+}
+
+/// Dessine trois bactéries connues (courte, longue, en cours d'étranglement) par la passe des bâtonnets,
+/// sous une vue zoomée et décentrée, et compare chaque pixel au raster CPU de `bacillus.rs`.
+fn compare_bacilli(gpu: &Gpu) -> Result<BacilliOutcome, String> {
+    let n = SELF_TEST_SIZE as u32;
+    let view = View {
+        center: [0.49, 0.5],
+        zoom: BACILLI_ZOOM,
+    };
+    let mut world = World::new(&gpu.device);
+    {
+        let w = world.edit();
+        [w.aspect_x, w.aspect_y] = [1.0, 1.0];
+        [w.screen_w, w.screen_h] = [n as f32, n as f32];
+        [w.view_x, w.view_y] = view.center;
+        w.view_zoom = view.zoom;
+    }
+    world.upload(&gpu.queue);
+    let trail = Trail::new(&gpu.device, n);
+    let medium = Medium::new(&gpu.device, n, &world, &trail);
+    let mut bacteria = Bacteria::new(&gpu.device, &world, &medium, &trail);
+    let division = traits(DEFAULT_GENOME).division;
+    let bacterium = |pos, angle, progress: f32, hue| Bacterium {
+        pos,
+        angle,
+        energy: progress * division,
+        genome: with_gene(DEFAULT_GENOME, HUE, hue),
+        memory: 0.0,
+    };
+    let population = [
+        bacterium([60.5, 62.0], 0.3, 0.3, 0),
+        bacterium([63.8, 63.2], 1.2, 0.7, 5),
+        bacterium([61.9, 65.6], -0.5, 0.97, 10),
+    ];
+    bacteria.upload(&gpu.queue, &population, &[1, 2, 3]);
+    let microscope = Microscope::new(
+        &gpu.device,
+        wgpu::TextureFormat::Rgba8Unorm,
+        Sources {
+            world: &world,
+            medium: &medium,
+            trail: &trail,
+            bacteria: &bacteria,
+        },
+        n,
+        n,
+    );
+    let profiler = Profiler::new(&gpu.device, &gpu.queue, false);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    microscope.encode_bacilli(&mut encoder, Bacilli::Draw, &profiler);
+    gpu.queue.submit([encoder.finish()]);
+    let texels = read_texture(gpu, microscope.bacilli_texture(), 8)?;
+    let texels: &[u16] = bytemuck::cast_slice(&texels);
+
+    let pixel = n as f32 / (n as f32 * view.zoom);
+    let mut max_error = 0.0f32;
+    let mut covered = 0;
+    for y in 0..n {
+        for x in 0..n {
+            let (sx, sy) = screen_to_sim(x as f32 + 0.5, y as f32 + 0.5, n, n, n, view);
+            let mut want = [0.0f32; 4];
+            for b in &population {
+                let s = bacillus::shape(b.energy, traits(b.genome).division);
+                let k = bacillus::intensity(
+                    bacillus::sdf(bacillus::to_local([sx, sy], b.pos, b.angle), &s),
+                    pixel,
+                );
+                let hue = bacillus::hue_rgb(f32::from(gene(b.genome, HUE) as u8) / 15.0);
+                for c in 0..3 {
+                    want[c] += hue[c] * k;
+                }
+                want[3] += k;
+            }
+            let i = (y * n + x) as usize * 4;
+            let got: [f32; 4] =
+                std::array::from_fn(|c| half::f16::from_bits(texels[i + c]).to_f32());
+            if got[3] > 0.0 {
+                covered += 1;
+            }
+            for c in 0..4 {
+                max_error = max_error.max((got[c] - want[c]).abs());
+            }
+        }
+    }
+    Ok(BacilliOutcome { max_error, covered })
 }
 
 fn verdict(ok: bool) -> &'static str {
@@ -887,12 +998,16 @@ fn compare_post(gpu: &Gpu, mode: u32, fluo_mask: u32, bloom: f32) -> Result<(u8,
     );
     let mut medium = Medium::new(&gpu.device, size, &world, &trail_buffers);
     let format = wgpu::TextureFormat::Rgba8Unorm;
+    let bacteria = Bacteria::new(&gpu.device, &world, &medium, &trail_buffers);
     let microscope = Microscope::new(
         &gpu.device,
         format,
-        &world,
-        &medium,
-        &trail_buffers,
+        Sources {
+            world: &world,
+            medium: &medium,
+            trail: &trail_buffers,
+            bacteria: &bacteria,
+        },
         size,
         size,
     );
@@ -919,6 +1034,7 @@ fn compare_post(gpu: &Gpu, mode: u32, fluo_mask: u32, bloom: f32) -> Result<(u8,
         &mut encoder,
         &target.create_view(&Default::default()),
         medium.current,
+        Bacilli::Skip,
         &profiler,
     );
     gpu.queue.submit([encoder.finish()]);

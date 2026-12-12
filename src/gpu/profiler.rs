@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Début et fin de chaque passe mesurée, dans l'ordre de `Pass`.
-const QUERY_COUNT: u32 = 14;
+const QUERY_COUNT: u32 = 16;
 
 /// Passes mesurées. Seul le premier tick de la frame est horodaté : les temps sont par tick.
 #[derive(Clone, Copy)]
@@ -18,6 +18,8 @@ pub enum Pass {
     Bloom = 4,
     Finish = 5,
     Bacteria = 6,
+    /// Bâtonnets (bactéries dessinées au fort zoom).
+    Bacilli = 7,
 }
 const READ_EVERY: u32 = 15;
 const IDLE: u8 = 0;
@@ -39,6 +41,7 @@ pub struct Profiler {
     pending_steps: u32,
     pending_agents: bool,
     pending_bacteria: bool,
+    pending_bacilli: bool,
     /// Milieu, pour `compute_steps` sous-pas (un tick).
     pub compute_ms: f32,
     pub compute_steps: u32,
@@ -48,6 +51,8 @@ pub struct Profiler {
     pub compose_ms: f32,
     pub bloom_ms: f32,
     pub finish_ms: f32,
+    /// NaN quand la passe est sautée (vue sous le seuil des bâtonnets).
+    pub bacilli_ms: f32,
 }
 
 impl Profiler {
@@ -81,6 +86,7 @@ impl Profiler {
             pending_steps: 0,
             pending_agents: false,
             pending_bacteria: false,
+            pending_bacilli: false,
             compute_ms: f32::NAN,
             compute_steps: 0,
             agents_ms: f32::NAN,
@@ -89,6 +95,7 @@ impl Profiler {
             compose_ms: f32::NAN,
             bloom_ms: f32::NAN,
             finish_ms: f32::NAN,
+            bacilli_ms: f32::NAN,
         }
     }
 
@@ -100,6 +107,17 @@ impl Profiler {
                 query_set: &q.set,
                 beginning_of_pass_write_index: Some(first),
                 end_of_pass_write_index: Some(first + 1),
+            })
+    }
+
+    /// Début seulement d'une mesure qui s'achève dans une passe de rendu (densité puis composition).
+    pub fn compute_begin(&self, pass: Pass) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+        self.queries
+            .as_ref()
+            .map(|q| wgpu::ComputePassTimestampWrites {
+                query_set: &q.set,
+                beginning_of_pass_write_index: Some(pass as u32 * 2),
+                end_of_pass_write_index: None,
             })
     }
 
@@ -125,13 +143,14 @@ impl Profiler {
     /// Seules les frames qui calculent (`steps` : sous-pas du tick mesuré, > 0) sont échantillonnées.
     /// `agents` : vrai si les passes agents et traces ont été horodatées ; sinon leurs temps valent NaN
     /// (une requête non écrite dans la frame ne contient rien de fiable).
-    /// `bacteria` : idem pour la passe des bactéries.
+    /// `bacteria` : idem pour la passe des bactéries, `bacilli` pour celle des bâtonnets.
     pub fn resolve(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         steps: u32,
         agents: bool,
         bacteria: bool,
+        bacilli: bool,
     ) {
         self.frame = self.frame.wrapping_add(1);
         let Some(q) = &self.queries else { return };
@@ -143,6 +162,7 @@ impl Profiler {
         self.pending_steps = steps;
         self.pending_agents = agents;
         self.pending_bacteria = bacteria;
+        self.pending_bacilli = bacilli;
         encoder.resolve_query_set(&q.set, 0..QUERY_COUNT, &q.resolve, 0);
         encoder.copy_buffer_to_buffer(&q.resolve, 0, &q.read, 0, u64::from(QUERY_COUNT) * 8);
         self.copied = true;
@@ -189,6 +209,11 @@ impl Profiler {
                 self.finish_ms = ms(t[10], t[11]);
                 self.bacteria_ms = if self.pending_bacteria {
                     ms(t[12], t[13])
+                } else {
+                    f32::NAN
+                };
+                self.bacilli_ms = if self.pending_bacilli {
+                    ms(t[14], t[15])
                 } else {
                     f32::NAN
                 };

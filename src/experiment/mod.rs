@@ -30,6 +30,7 @@ pub fn apply_settings(w: &mut WorldParams, s: &Settings) {
     w.bloom_knee = s.bloom_knee;
     w.bloom_intensity = s.bloom_intensity;
     w.vignette = s.vignette;
+    w.bacilli_zoom = s.bacilli_zoom;
     w.substeps = s.substeps;
     w.bact_mutation = s.mutation;
     w.bact_move_cost = s.move_cost;

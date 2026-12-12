@@ -23,13 +23,19 @@ impl Default for View {
 }
 
 /// Pixel de fenêtre vers position dans la boîte (fraction, 0 à 1 dans le carré de simulation).
-pub fn screen_to_box(_px: f32, _py: f32, _width: u32, _height: u32, _view: View) -> [f32; 2] {
-    todo!()
+pub fn screen_to_box(px: f32, py: f32, width: u32, height: u32, view: View) -> [f32; 2] {
+    let a = contain_aspect(width, height);
+    let uv = [px / width.max(1) as f32, py / height.max(1) as f32];
+    [0, 1].map(|i| (uv[i] - 0.5) * a[i] / view.zoom + view.center[i])
 }
 
+// Reproduit par `box_to_view` de compose.wgsl et par `vs_bacilli` ; ici, vérifié par `cargo test`.
+#[cfg_attr(not(test), allow(dead_code))]
 /// Inverse de `screen_to_box`.
-pub fn box_to_screen(_b: [f32; 2], _width: u32, _height: u32, _view: View) -> [f32; 2] {
-    todo!()
+pub fn box_to_screen(b: [f32; 2], width: u32, height: u32, view: View) -> [f32; 2] {
+    let a = contain_aspect(width, height);
+    let size = [width.max(1) as f32, height.max(1) as f32];
+    [0, 1].map(|i| ((b[i] - view.center[i]) * view.zoom / a[i] + 0.5) * size[i])
 }
 
 /// Pixel de fenêtre vers coordonnées de cellule de simulation.
@@ -47,23 +53,37 @@ pub fn screen_to_sim(
 }
 
 /// Borne le zoom et garde la vue dans la boîte (centrée sur un axe que la vue couvre déjà en entier).
-pub fn clamp_view(_view: View, _width: u32, _height: u32) -> View {
-    todo!()
+pub fn clamp_view(view: View, width: u32, height: u32) -> View {
+    let a = contain_aspect(width, height);
+    let zoom = view.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+    let center = [0, 1].map(|i| {
+        let half = 0.5 * a[i] / zoom;
+        if half >= 0.5 {
+            0.5
+        } else {
+            view.center[i].clamp(half, 1.0 - half)
+        }
+    });
+    View { center, zoom }
 }
 
 /// Zoom d'un facteur `factor` autour du pixel `(px, py)`, qui reste sous le curseur (hors des bords).
-pub fn zoom_at(_view: View, _px: f32, _py: f32, _width: u32, _height: u32, _factor: f32) -> View {
-    todo!()
+pub fn zoom_at(view: View, px: f32, py: f32, width: u32, height: u32, factor: f32) -> View {
+    let grabbed = screen_to_box(px, py, width, height, view);
+    let zoom = (view.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+    let a = contain_aspect(width, height);
+    let uv = [px / width.max(1) as f32, py / height.max(1) as f32];
+    let center = [0, 1].map(|i| grabbed[i] - (uv[i] - 0.5) * a[i] / zoom);
+    clamp_view(View { center, zoom }, width, height)
 }
 
 /// Déplacement de la vue qui suit un glisser de `(dx, dy)` pixels : le contenu suit la souris.
-pub fn pan(_view: View, _dx: f32, _dy: f32, _width: u32, _height: u32) -> View {
-    todo!()
-}
-
-#[allow(dead_code)]
-fn aspect(width: u32, height: u32) -> [f32; 2] {
-    contain_aspect(width, height)
+pub fn pan(view: View, dx: f32, dy: f32, width: u32, height: u32) -> View {
+    let a = contain_aspect(width, height);
+    let size = [width.max(1) as f32, height.max(1) as f32];
+    let d = [dx, dy];
+    let center = [0, 1].map(|i| view.center[i] - d[i] / size[i] * a[i] / view.zoom);
+    clamp_view(View { center, ..view }, width, height)
 }
 
 #[cfg(test)]
@@ -90,6 +110,17 @@ mod tests {
     }
 
     #[test]
+    fn vue_par_defaut_en_portrait() {
+        // 800 x 1600 : le carré occupe y de 400 à 1200.
+        let v = View::default();
+        assert_eq!(screen_to_sim(0.0, 400.0, 800, 1600, 1024, v), (0.0, 0.0));
+        assert_eq!(
+            screen_to_sim(800.0, 1200.0, 800, 1600, 1024, v),
+            (1024.0, 1024.0)
+        );
+    }
+
+    #[test]
     fn aller_retour_ecran_boite_ecran() {
         let v = View {
             center: [0.3, 0.7],
@@ -97,7 +128,12 @@ mod tests {
         };
         for &(px, py) in &[(0.0, 0.0), (800.0, 400.0), (1234.5, 77.0)] {
             let b = screen_to_box(px, py, W, H, v);
-            assert!(close(box_to_screen(b, W, H, v), [px, py]), "{px} {py}");
+            let back = box_to_screen(b, W, H, v);
+            // En pixels : 1e-2 px, la précision du f32 à 1000 px de l'origine.
+            assert!(
+                (back[0] - px).abs() < 1e-2 && (back[1] - py).abs() < 1e-2,
+                "{back:?}"
+            );
         }
     }
 
