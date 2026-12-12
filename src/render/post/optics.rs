@@ -14,6 +14,10 @@ pub const RAW: u32 = 4;
 pub const DAPI: u32 = 1;
 pub const GFP: u32 = 2;
 pub const RFP: u32 = 4;
+/// Bactéries : leur propre couleur de lignée.
+pub const BACT: u32 = 8;
+/// Virgule fixe de la couleur des bactéries (= bacteria.wgsl).
+pub const COLOR_SCALE: f32 = 256.0;
 
 /// Valeurs d'une cellule de simulation.
 #[derive(Clone, Copy, Debug, Default)]
@@ -21,6 +25,8 @@ pub struct Sample {
     pub a: f32,
     pub b: f32,
     pub trail: f32,
+    /// Couleur de lignée cumulée des bactéries de la cellule (en unités de bactérie : couleur / COLOR_SCALE).
+    pub bact: Rgb,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -48,6 +54,16 @@ pub const GFP_COLOR: Rgb = [0.3, 1.0, 0.35];
 pub const RFP_COLOR: Rgb = [1.0, 0.25, 0.2];
 pub const FLUO_B: f32 = 4.0;
 pub const FLUO_A: f32 = 2.0;
+/// Bactéries : absorption en fond clair, poids dans la densité, gain en fluorescence.
+pub const BACT_OD: f32 = 1.5;
+pub const BACT_DENSITY: f32 = 0.3;
+/// Modéré : au-delà, ACES compresse les lignées vers le blanc (constaté sur un rendu réel).
+pub const FLUO_BACT: f32 = 0.6;
+
+/// Quantité de bactéries d'une cellule : le canal le plus fort de leur couleur cumulée.
+pub fn bact_amount(c: Rgb) -> f32 {
+    c[0].max(c[1]).max(c[2])
+}
 
 /// Niveaux de la chaîne de bloom : demi-résolution, puis /4, /8, /16, /32.
 pub const BLOOM_LEVELS: usize = 5;
@@ -131,7 +147,7 @@ pub fn vignette(r: f32, soft: f32) -> f32 {
 }
 
 pub fn density(s: Sample, trail_weight: f32) -> f32 {
-    s.b + s.trail * trail_weight
+    s.b + s.trail * trail_weight + bact_amount(s.bact) * BACT_DENSITY
 }
 
 fn scale(c: Rgb, k: f32) -> Rgb {
@@ -167,9 +183,15 @@ fn compose_unbounded(look: &Look, center: Sample, d_at: impl Fn(i32, i32) -> f32
     let w = look.trail_weight;
     match look.mode {
         BRIGHTFIELD => {
+            // Une bactérie absorbe le complément de sa couleur (et un peu de tout) : elle paraît de sa teinte.
+            let amount = bact_amount(center.bact);
+            let bact_od = center.bact.map(|c| BACT_OD * (1.3 * amount - c));
             let od = add(
-                scale(EPS_H, center.b * H_SCALE),
-                scale(EPS_E, center.trail * w),
+                add(
+                    scale(EPS_H, center.b * H_SCALE),
+                    scale(EPS_E, center.trail * w),
+                ),
+                bact_od,
             );
             let t = beer_lambert(od);
             [0, 1, 2].map(|i| LIGHT[i] * t[i])
@@ -195,13 +217,17 @@ fn compose_unbounded(look: &Look, center: Sample, d_at: impl Fn(i32, i32) -> f32
             let dapi = scale(DAPI_COLOR, center.b * FLUO_B * on(DAPI));
             let gfp = scale(GFP_COLOR, center.trail * w * on(GFP));
             let rfp = scale(RFP_COLOR, (1.0 - center.a).max(0.0) * FLUO_A * on(RFP));
-            add(add(dapi, gfp), rfp)
+            let bact = scale(center.bact, FLUO_BACT * on(BACT));
+            add(add(add(dapi, gfp), rfp), bact)
         }
         _ => {
             let glow = 1.0 - (-w * center.trail).exp();
             add(
-                palette((center.b * 3.0).clamp(0.0, 1.0)),
-                scale([1.0, 0.62, 0.22], glow),
+                add(
+                    palette((center.b * 3.0).clamp(0.0, 1.0)),
+                    scale([1.0, 0.62, 0.22], glow),
+                ),
+                center.bact,
             )
         }
     }
@@ -222,7 +248,7 @@ mod tests {
     fn look(mode: u32) -> Look {
         Look {
             mode,
-            fluo_mask: DAPI | GFP | RFP,
+            fluo_mask: DAPI | GFP | RFP | BACT,
             trail_weight: 0.02,
         }
     }
@@ -231,6 +257,7 @@ mod tests {
         a: 1.0,
         b: 0.0,
         trail: 0.0,
+        bact: [0.0; 3],
     };
 
     #[test]
@@ -279,9 +306,8 @@ mod tests {
     #[test]
     fn scene_hdr_bornee_sous_le_maximum_du_f16() {
         let huge = Sample {
-            a: 1.0,
-            b: 0.0,
             trail: 1e9,
+            ..EMPTY
         };
         let c = compose(&look(FLUORESCENCE), huge, |_, _| 0.0);
         assert!(c.iter().all(|v| *v <= HDR_MAX), "{c:?}");
@@ -378,6 +404,7 @@ mod tests {
             a: 0.5,
             b: 0.3,
             trail: 40.0,
+            bact: [0.2, 0.9, 0.4],
         };
         let with = |mask| {
             compose(
@@ -390,8 +417,8 @@ mod tests {
             )
         };
         assert_eq!(with(0), [0.0; 3]);
-        let sum = with(DAPI | GFP | RFP);
-        let parts = [with(DAPI), with(GFP), with(RFP)];
+        let sum = with(DAPI | GFP | RFP | BACT);
+        let parts = [with(DAPI), with(GFP), with(RFP), with(BACT)];
         for c in 0..3 {
             let added: f32 = parts.iter().map(|p| p[c]).sum();
             assert!((sum[c] - added).abs() < 1e-5);
@@ -399,6 +426,26 @@ mod tests {
         assert!(with(DAPI)[2] > with(DAPI)[0]); // DAPI bleu
         assert!(with(GFP)[1] > with(GFP)[0]); // GFP vert
         assert!(with(RFP)[0] > with(RFP)[2]); // RFP rouge
+    }
+
+    #[test]
+    fn bacteries_visibles_dans_chaque_mode() {
+        let red = Sample {
+            bact: [1.0, 0.25, 0.25],
+            ..EMPTY
+        };
+        // Fond clair : une bactérie rouge absorbe surtout le vert et le bleu.
+        let bf = compose(&look(BRIGHTFIELD), red, |_, _| 0.0);
+        let empty = compose(&look(BRIGHTFIELD), EMPTY, |_, _| 0.0);
+        assert!(
+            bf[1] < empty[1] && bf[2] < empty[2] && bf[0] > bf[1],
+            "{bf:?}"
+        );
+        // Fluorescence : sa couleur, telle quelle (au gain près).
+        let fl = compose(&look(FLUORESCENCE), red, |_, _| 0.0);
+        assert!(fl[0] > fl[1] && fl[1] > 0.0, "{fl:?}");
+        // Densité : une bactérie pèse dans le contraste de phase et le fond noir.
+        assert!(density(red, 0.02) > density(EMPTY, 0.02));
     }
 
     #[test]

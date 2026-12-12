@@ -17,6 +17,7 @@ use crate::render::post::Microscope;
 use crate::sim::clock::FixedClock;
 use crate::sim::medium::gpu::{InitMode, Medium};
 use crate::sim::microbes::agents::{Agents, Trail};
+use crate::sim::microbes::bacteria_gpu::Bacteria;
 use crate::sim::world::{BrushMode, World, WorldParams};
 use crate::ui::brush::{Brush, contain_aspect};
 use crate::ui::panel::{self, ExperimentUi, Settings, Stats};
@@ -26,6 +27,8 @@ const SIM_SIZE: u32 = 1024;
 const AGENT_COUNT: u32 = 1 << 20;
 /// Agents replacés par frame sous le pinceau d'ensemencement.
 const SEED_PER_FRAME: u32 = 2048;
+/// Bactéries semées par frame sous le pinceau « bactéries ».
+const BACTERIA_SEED_PER_FRAME: u32 = 1024;
 const STATS_EVERY: u32 = 15;
 
 pub fn run() -> Result<(), String> {
@@ -75,6 +78,9 @@ struct State {
     trail: Trail,
     medium: Medium,
     agents: Agents,
+    bacteria: Bacteria,
+    /// Change à chaque frame d'ensemencement : les bactéries semées ne se ressemblent pas.
+    bacteria_salt: u32,
     microscope: Microscope,
     profiler: Profiler,
     egui_ctx: egui::Context,
@@ -88,6 +94,8 @@ struct State {
     capture: Capture,
     /// Traces à effacer dans la prochaine frame encodée, que les agents tournent ou non.
     clear_trail: bool,
+    /// Cartes des bactéries à vider une fois (bactéries arrêtées ou vidées).
+    clear_bacteria_maps: bool,
     seed_offset: u32,
     last: Instant,
     frames: u32,
@@ -158,14 +166,15 @@ impl State {
             set_screen(w, config.width, config.height);
         }
         let trail = Trail::new(&gpu.device, SIM_SIZE);
-        let medium = Medium::new(&gpu.device, SIM_SIZE, &world, &trail.map);
+        let medium = Medium::new(&gpu.device, SIM_SIZE, &world, &trail);
         let agents = Agents::new(&gpu.device, &mut world, &medium, &trail, AGENT_COUNT);
+        let bacteria = Bacteria::new(&gpu.device, &world, &medium, &trail);
         let microscope = Microscope::new(
             &gpu.device,
             config.format,
             &world,
             &medium,
-            &trail.map,
+            &trail,
             config.width,
             config.height,
         );
@@ -190,6 +199,8 @@ impl State {
             gpu_medium_steps: 0,
             gpu_agents_ms: f32::NAN,
             gpu_trail_ms: f32::NAN,
+            gpu_bacteria_ms: f32::NAN,
+            bacteria_alive: 0,
             gpu_compose_ms: f32::NAN,
             gpu_bloom_ms: f32::NAN,
             gpu_finish_ms: f32::NAN,
@@ -206,6 +217,8 @@ impl State {
             trail,
             medium,
             agents,
+            bacteria,
+            bacteria_salt: 0,
             microscope,
             profiler,
             egui_ctx,
@@ -217,6 +230,7 @@ impl State {
             brush: Brush::default(),
             capture: Capture::default(),
             clear_trail: false,
+            clear_bacteria_maps: false,
             experiment: ExperimentUi {
                 name: "essai".to_string(),
                 presets: preset::list(),
@@ -338,6 +352,7 @@ impl State {
             self.experiment.status = format!("graine {}", self.settings.seed);
             actions.reset = true;
             actions.agents_reset = true;
+            actions.bacteria_reset = true;
         }
         if actions.capture
             && let Some(message) = self.capture.request()
@@ -373,6 +388,7 @@ impl State {
                     apply_settings(self.world.edit(), &self.settings);
                     actions.reset = true;
                     actions.agents_reset = true;
+                    actions.bacteria_reset = true;
                     self.experiment.name = name.clone();
                     self.experiment.status = if warnings.is_empty() {
                         format!("preset « {name} » chargé (graine {})", self.settings.seed)
@@ -425,6 +441,13 @@ impl State {
                 self.clear_trail = true;
             }
         }
+        if actions.bacteria_reset {
+            self.bacteria.reset();
+            self.clear_bacteria_maps = true;
+        }
+        if actions.world_changed && !self.settings.bacteria_on {
+            self.clear_bacteria_maps = true;
+        }
         if actions.step {
             self.settings.paused = true;
             self.clock.request_step();
@@ -455,6 +478,20 @@ impl State {
             self.seed_offset = (self.seed_offset + SEED_PER_FRAME) % AGENT_COUNT;
         } else if self.world.params().seed_count != 0 {
             self.world.edit().seed_count = 0;
+        }
+        // Bactéries : naissances sous le pinceau, passées par la passe des naissances (liste libre).
+        let seeding_bacteria = ticks > 0
+            && inside
+            && self.brush.active
+            && self.settings.bacteria_on
+            && self.settings.brush_mode == BrushMode::Bacteria;
+        if seeding_bacteria {
+            self.bacteria_salt = self.bacteria_salt.wrapping_add(1);
+            let w = self.world.edit();
+            w.bact_seed_count = BACTERIA_SEED_PER_FRAME;
+            w.bact_seed_salt = self.bacteria_salt;
+        } else if self.world.params().bact_seed_count != 0 {
+            self.world.edit().bact_seed_count = 0;
         }
 
         // Textures d'egui appliquées avant l'image : si l'acquisition échoue, l'atlas de polices
@@ -509,6 +546,7 @@ impl State {
         // et continueraient de nourrir B).
         let agents_on = ticks > 0 && self.settings.agents_on;
         let trail_on = ticks > 0;
+        let bacteria_on = ticks > 0 && self.settings.bacteria_on;
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         if std::mem::take(&mut self.clear_trail) {
             self.trail.clear(&mut encoder);
@@ -529,6 +567,17 @@ impl State {
             if trail_on {
                 self.agents
                     .encode_trail(&mut encoder, self.medium.current, ts(Pass::Trail));
+            }
+            // Bactéries : la consommation et la couleur ne valent que pour ce tick. Arrêtées, leurs cartes
+            // restent vides (sinon le milieu continuerait de retirer du nutriment).
+            if bacteria_on
+                || (ticks > 0 && tick == 0 && std::mem::take(&mut self.clear_bacteria_maps))
+            {
+                self.trail.clear_bacteria(&mut encoder);
+            }
+            if bacteria_on {
+                self.bacteria
+                    .encode(&mut encoder, self.medium.current, ts(Pass::Bacteria));
             }
             self.medium.encode(&mut encoder, substeps, ts(Pass::Medium));
         }
@@ -562,7 +611,9 @@ impl State {
                 .forget_lifetime();
             self.egui_renderer.render(&mut pass, &paint_jobs, &screen);
         }
-        self.profiler.resolve(&mut encoder, substeps, agents_on);
+        self.profiler
+            .resolve(&mut encoder, substeps, agents_on, bacteria_on);
+        self.bacteria.resolve(&mut encoder);
         // Un seul submit par frame (les tampons d'egui passent dans le même appel).
         self.gpu.queue.submit(
             egui_commands
@@ -572,6 +623,7 @@ impl State {
         self.window.pre_present_notify();
         self.gpu.queue.present(frame);
         self.profiler.after_submit(&self.gpu.device);
+        self.bacteria.after_submit(&self.gpu.device);
         if let Some(message) = self.capture.after_submit(&self.gpu.device) {
             self.experiment.status = message;
         }
@@ -584,6 +636,8 @@ impl State {
             self.stats.gpu_medium_steps = self.profiler.compute_steps;
             self.stats.gpu_agents_ms = self.profiler.agents_ms;
             self.stats.gpu_trail_ms = self.profiler.trail_ms;
+            self.stats.gpu_bacteria_ms = self.profiler.bacteria_ms;
+            self.stats.bacteria_alive = self.bacteria.alive;
             self.stats.gpu_compose_ms = self.profiler.compose_ms;
             self.stats.gpu_bloom_ms = self.profiler.bloom_ms;
             self.stats.gpu_finish_ms = self.profiler.finish_ms;

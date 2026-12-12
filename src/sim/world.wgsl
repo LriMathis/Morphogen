@@ -26,7 +26,7 @@ struct World {
   agent_count: u32,
   seed_offset: u32,
   seed_count: u32,
-  _pad_agents: u32,
+  substeps: u32,
   // microscope
   aspect_x: f32,
   aspect_y: f32,
@@ -40,6 +40,11 @@ struct World {
   vignette: f32,
   screen_w: f32,
   screen_h: f32,
+  // bactéries
+  bact_seed_count: u32,
+  bact_seed_salt: u32,
+  bact_mutation: f32,
+  bact_move_cost: f32,
 };
 
 @group(0) @binding(0) var<uniform> world: World;

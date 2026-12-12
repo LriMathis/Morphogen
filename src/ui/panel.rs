@@ -3,6 +3,7 @@
 use crate::experiment::limits;
 use crate::render::post::optics;
 use crate::sim::medium::presets::PRESETS;
+use crate::sim::microbes::bacteria::CAPACITY as BACTERIA_CAPACITY;
 use crate::sim::microbes::physarum::{AgentParams, JONES};
 use crate::sim::world::BrushMode;
 use crate::ui::help::{self, Help};
@@ -41,6 +42,13 @@ pub struct Settings {
     pub bloom_intensity: f32,
     pub vignette: f32,
     pub trail_weight: f32,
+    pub bacteria_on: bool,
+    /// Probabilité de mutation de chaque gène à la division.
+    pub mutation: f32,
+    /// Énergie perdue par cellule parcourue.
+    pub move_cost: f32,
+    /// Canal de fluorescence des bactéries.
+    pub bact_fluo: bool,
     pub show_help: bool,
 }
 
@@ -70,7 +78,10 @@ impl Settings {
 
     pub fn fluo_mask(&self) -> u32 {
         let bit = |on: bool, b: u32| if on { b } else { 0 };
-        bit(self.dapi, optics::DAPI) | bit(self.gfp, optics::GFP) | bit(self.rfp, optics::RFP)
+        bit(self.dapi, optics::DAPI)
+            | bit(self.gfp, optics::GFP)
+            | bit(self.rfp, optics::RFP)
+            | bit(self.bact_fluo, optics::BACT)
     }
 
     pub fn agent_params(&self) -> AgentParams {
@@ -118,6 +129,10 @@ impl Default for Settings {
             vignette: 0.25,
             // Traces de 50 à 200 sur les filaments : 0.005 les ramène au niveau de B sans saturer la phase.
             trail_weight: 0.005,
+            bacteria_on: true,
+            mutation: 0.02,
+            move_cost: 0.01,
+            bact_fluo: true,
             show_help: false,
         }
     }
@@ -130,6 +145,9 @@ pub struct Stats {
     pub gpu_medium_steps: u32,
     pub gpu_agents_ms: f32,
     pub gpu_trail_ms: f32,
+    pub gpu_bacteria_ms: f32,
+    /// Population relue de manière asynchrone (quelques frames de retard).
+    pub bacteria_alive: u32,
     pub gpu_compose_ms: f32,
     pub gpu_bloom_ms: f32,
     pub gpu_finish_ms: f32,
@@ -150,6 +168,7 @@ pub struct Actions {
     pub load: Option<String>,
     pub refresh_presets: bool,
     pub capture: bool,
+    pub bacteria_reset: bool,
 }
 
 /// État de la fenêtre Expérience (interface seulement, pas enregistré dans les presets).
@@ -214,7 +233,8 @@ pub fn show(
                 .on_hover_text(help::PRESET.text);
             actions.params_changed |= slider(ui, &mut s.f, limits::F, &help::F, Some(4));
             actions.params_changed |= slider(ui, &mut s.k, limits::K, &help::K, Some(4));
-            slider(ui, &mut s.substeps, limits::SUBSTEPS, &help::SUBSTEPS, None);
+            actions.params_changed |=
+                slider(ui, &mut s.substeps, limits::SUBSTEPS, &help::SUBSTEPS, None);
             ui.label(format!("{} :", help::BRUSH_MODE.label))
                 .on_hover_text(help::BRUSH_MODE.text);
             ui.horizontal_wrapped(|ui| {
@@ -224,6 +244,7 @@ pub fn show(
                     (BrushMode::Nutrient, "nutriment"),
                     (BrushMode::Toxin, "toxine"),
                     (BrushMode::Eraser, "gomme"),
+                    (BrushMode::Bacteria, "bactéries"),
                 ] {
                     actions.params_changed |= ui
                         .radio_value(&mut s.brush_mode, mode, name)
@@ -267,6 +288,11 @@ pub fn show(
                 "GPU agents : {}, traces : {} (par tick)",
                 ms(stats.gpu_agents_ms),
                 ms(stats.gpu_trail_ms)
+            ));
+            ui.label(format!(
+                "GPU bactéries : {} (par tick, {} vivantes)",
+                ms(stats.gpu_bacteria_ms),
+                stats.bacteria_alive
             ));
             let post = stats.gpu_compose_ms + stats.gpu_bloom_ms + stats.gpu_finish_ms;
             ui.label(format!(
@@ -345,6 +371,7 @@ pub fn show(
                         (&mut s.dapi, "DAPI"),
                         (&mut s.gfp, "GFP"),
                         (&mut s.rfp, "RFP"),
+                        (&mut s.bact_fluo, "bactéries"),
                     ] {
                         changed |= ui
                             .checkbox(on, name)
@@ -380,6 +407,39 @@ pub fn show(
                 .checkbox(&mut s.raw, help::RAW.label)
                 .on_hover_text(help::RAW.text)
                 .changed();
+            actions.world_changed |= changed;
+        });
+    egui::Window::new("Bactéries")
+        .default_pos([340.0, 260.0])
+        .resizable(false)
+        .show(ctx, |ui| {
+            let mut changed = false;
+            changed |= ui
+                .checkbox(&mut s.bacteria_on, help::BACTERIA_ON.label)
+                .on_hover_text(help::BACTERIA_ON.text)
+                .changed();
+            changed |= slider(
+                ui,
+                &mut s.mutation,
+                limits::MUTATION,
+                &help::MUTATION,
+                Some(3),
+            );
+            changed |= slider(
+                ui,
+                &mut s.move_cost,
+                limits::MOVE_COST,
+                &help::MOVE_COST,
+                Some(3),
+            );
+            ui.label(format!("population : {}", stats.bacteria_alive));
+            if stats.bacteria_alive >= BACTERIA_CAPACITY {
+                ui.label("capacité atteinte : plus aucune naissance ni ensemencement");
+            }
+            actions.bacteria_reset = ui
+                .button(help::BACTERIA_RESET.label)
+                .on_hover_text(help::BACTERIA_RESET.text)
+                .clicked();
             actions.world_changed |= changed;
         });
     egui::Window::new("Expérience")
@@ -497,6 +557,8 @@ mod tests {
                 gpu_medium_steps: 0,
                 gpu_agents_ms: 0.0,
                 gpu_trail_ms: 0.0,
+                gpu_bacteria_ms: 0.0,
+                bacteria_alive: 0,
                 gpu_compose_ms: 0.0,
                 gpu_bloom_ms: 0.0,
                 gpu_finish_ms: 0.0,
@@ -524,8 +586,11 @@ mod tests {
         assert_eq!(s.render_mode(), optics::PHASE);
         s.raw = true;
         assert_eq!(s.render_mode(), optics::RAW);
-        assert_eq!(s.fluo_mask(), optics::DAPI | optics::GFP | optics::RFP);
+        let all = optics::DAPI | optics::GFP | optics::RFP | optics::BACT;
+        assert_eq!(s.fluo_mask(), all);
         s.gfp = false;
+        assert_eq!(s.fluo_mask(), optics::DAPI | optics::RFP | optics::BACT);
+        s.bact_fluo = false;
         assert_eq!(s.fluo_mask(), optics::DAPI | optics::RFP);
         (s.dapi, s.rfp) = (false, false);
         assert_eq!(s.fluo_mask(), 0);

@@ -48,9 +48,8 @@ pub fn step(
 }
 
 // Chimie des canaux R (nutriment) et G (toxine), partagée avec medium.wgsl.
-/// Diffusion et retour vers 1 du nutriment.
+/// Diffusion de l'excédent de nutriment (canal R : 0 au repos ; sa décroissance est dans `nutrient_tick`).
 pub const NUTRIENT_DIFFUSION: f32 = 0.2;
-pub const NUTRIENT_RELAX: f32 = 0.002;
 /// Diffusion et décroissance de la toxine.
 pub const TOXIN_DIFFUSION: f32 = 0.1;
 pub const TOXIN_DECAY: f32 = 0.002;
@@ -72,23 +71,21 @@ pub struct FieldsMut<'a> {
     pub g: &'a mut [f32],
 }
 
-/// Un pas complet : Gray-Scott avec feed `f x R` et élimination `k + G x TOX_KILL` locaux, puis diffusion
-/// et retour vers 1 de R, diffusion et décroissance de G. Avec R = 1 et G = 0, A et B sont ceux de `step`.
+/// Un sous-pas complet : Gray-Scott avec feed `f x (1 + R)` et élimination `k + G x TOX_KILL` locaux (R est
+/// l'excédent de nutriment), puis diffusion de R, diffusion et décroissance de G. Avec R = 0 et G = 0, A et B
+/// sont exactement ceux de `step`.
 pub fn step_full(src: &Fields, out: &mut FieldsMut, w: usize, h: usize, p: &Params) {
     for y in 0..h {
         for x in 0..w {
             let i = y * w + x;
             let (av, bv, rv, gv) = (src.a[i], src.b[i], src.r[i], src.g[i]);
-            let f = p.f * rv;
+            let f = p.f * (1.0 + rv);
             let k = p.k + gv * TOX_KILL;
             let reaction = av * bv * bv;
             out.a[i] =
                 av + p.dt * (p.da * laplacian(src.a, w, h, x, y) - reaction + f * (1.0 - av));
             out.b[i] = bv + p.dt * (p.db * laplacian(src.b, w, h, x, y) + reaction - (k + f) * bv);
-            out.r[i] = rv
-                + p.dt
-                    * (NUTRIENT_DIFFUSION * laplacian(src.r, w, h, x, y)
-                        + NUTRIENT_RELAX * (1.0 - rv));
+            out.r[i] = rv + p.dt * (NUTRIENT_DIFFUSION * laplacian(src.r, w, h, x, y));
             out.g[i] =
                 gv + p.dt * (TOXIN_DIFFUSION * laplacian(src.g, w, h, x, y) - TOXIN_DECAY * gv);
         }
@@ -101,10 +98,22 @@ pub fn apply_brush(mode: u32, cell: [f32; 4]) -> [f32; 4] {
     let [a, b, r, g] = cell;
     match mode {
         0 => [0.5, 0.25, r, g],
-        2 => [a, b, 2.0, g],
+        2 => [a, b, 1.0, g],
         3 => [a, b, r, 1.0],
-        4 => [1.0, 0.0, 1.0, 0.0],
+        4 => [1.0, 0.0, 0.0, 0.0],
         _ => cell,
+    }
+}
+
+/// Décroissance relative de l'excédent de nutriment par tick : une source s'épuise en quelques
+/// secondes même sans bactérie. Relative (et non vers une valeur de base) pour survivre au f16.
+pub const NUTRIENT_DECAY_TICK: f32 = 0.003;
+
+/// Passe nutriment, une fois par tick avant les sous-pas : retire tout ce que les bactéries ont mangé
+/// (virgule fixe `scale`), sans descendre sous 0, puis applique la décroissance (même ordre que medium.wgsl).
+pub fn nutrient_tick(e: &mut [f32], consumed: &[u32], scale: f32) {
+    for (v, &c) in e.iter_mut().zip(consumed) {
+        *v = (*v - c as f32 / scale).max(0.0) * (1.0 - NUTRIENT_DECAY_TICK);
     }
 }
 
@@ -163,21 +172,22 @@ mod tests {
 
     #[test]
     fn sans_nutriment_ni_toxine_step_full_egale_step() {
+        // Excédent de nutriment nul et toxine nulle : exactement Gray-Scott.
         let (w, h) = (6, 5);
         let a: Vec<f32> = (0..w * h).map(|i| 0.5 + 0.01 * i as f32).collect();
         let b: Vec<f32> = (0..w * h).map(|i| 0.02 * (i % 7) as f32).collect();
-        let [oa, ob, or, og] = full(&a, &b, &vec![1.0; w * h], &vec![0.0; w * h], w, h);
+        let [oa, ob, or, og] = full(&a, &b, &vec![0.0; w * h], &vec![0.0; w * h], w, h);
         let (ra, rb) = run(&a, &b, w, h);
         assert_eq!(oa, ra);
         assert_eq!(ob, rb);
-        assert!(or.iter().all(|v| *v == 1.0) && og.iter().all(|v| *v == 0.0));
+        assert!(or.iter().all(|v| *v == 0.0) && og.iter().all(|v| *v == 0.0));
     }
 
     #[test]
     fn le_nutriment_augmente_le_feed_local() {
-        // A = 0.5 uniforme, B = 0 : seul le terme f x R x (1 − A) fait croître A.
-        let [plain, ..] = full(&[0.5; 9], &[0.0; 9], &[1.0; 9], &[0.0; 9], 3, 3);
-        let [fed, ..] = full(&[0.5; 9], &[0.0; 9], &[2.0; 9], &[0.0; 9], 3, 3);
+        // A = 0.5 uniforme, B = 0 : seul le terme f x (1 + excédent) x (1 − A) fait croître A.
+        let [plain, ..] = full(&[0.5; 9], &[0.0; 9], &[0.0; 9], &[0.0; 9], 3, 3);
+        let [fed, ..] = full(&[0.5; 9], &[0.0; 9], &[1.0; 9], &[0.0; 9], 3, 3);
         assert!(
             fed[4] > plain[4] && plain[4] > 0.5,
             "{} {}",
@@ -188,26 +198,39 @@ mod tests {
 
     #[test]
     fn la_toxine_fait_decroitre_b() {
-        let [_, clean, ..] = full(&[0.5; 9], &[0.2; 9], &[1.0; 9], &[0.0; 9], 3, 3);
-        let [_, poisoned, ..] = full(&[0.5; 9], &[0.2; 9], &[1.0; 9], &[1.0; 9], 3, 3);
+        let [_, clean, ..] = full(&[0.5; 9], &[0.2; 9], &[0.0; 9], &[0.0; 9], 3, 3);
+        let [_, poisoned, ..] = full(&[0.5; 9], &[0.2; 9], &[0.0; 9], &[1.0; 9], 3, 3);
         assert!(poisoned[4] < clean[4], "{} {}", poisoned[4], clean[4]);
     }
 
     #[test]
-    fn le_nutriment_revient_vers_un_et_la_toxine_decroit() {
-        let [_, _, r, g] = full(&[1.0; 9], &[0.0; 9], &[2.0; 9], &[1.0; 9], 3, 3);
-        assert!(r[4] < 2.0 && r[4] > 1.0, "{}", r[4]);
+    fn la_toxine_decroit_et_le_nutriment_uniforme_reste_entre_deux_ticks() {
+        // Le nutriment ne change qu'à la passe par tick (`nutrient_tick`) ; un sous-pas ne fait que le diffuser.
+        let [_, _, r, g] = full(&[1.0; 9], &[0.0; 9], &[1.0; 9], &[1.0; 9], 3, 3);
+        assert_eq!(r[4], 1.0);
         assert!(g[4] < 1.0 && g[4] > 0.0, "{}", g[4]);
     }
 
     #[test]
+    fn passe_nutriment_consommation_puis_decroissance_relative() {
+        let mut e = vec![1.0, 1.0, 0.001, 0.0];
+        nutrient_tick(&mut e, &[0, 4096 * 4, 4096, 0], 4096.0);
+        let k = 1.0 - NUTRIENT_DECAY_TICK;
+        assert_eq!(e, vec![k, 0.0, 0.0, 0.0]); // jamais négatif, zéro reste zéro
+        // Décroissance relative : visible même pour un petit excédent (elle survit au f16).
+        let mut small = vec![0.01];
+        nutrient_tick(&mut small, &[0], 4096.0);
+        assert!(small[0] < 0.01 && (0.01 - small[0]) / 0.01 > 2.0_f32.powi(-11));
+    }
+
+    #[test]
     fn effet_de_chaque_pinceau() {
-        let cell = [0.3, 0.2, 1.4, 0.5]; // a, b, r, g
-        assert_eq!(apply_brush(0, cell), [0.5, 0.25, 1.4, 0.5]);
+        let cell = [0.3, 0.2, 0.4, 0.5]; // a, b, excédent de nutriment, toxine
+        assert_eq!(apply_brush(0, cell), [0.5, 0.25, 0.4, 0.5]);
         assert_eq!(apply_brush(1, cell), cell);
-        assert_eq!(apply_brush(2, cell), [0.3, 0.2, 2.0, 0.5]);
-        assert_eq!(apply_brush(3, cell), [0.3, 0.2, 1.4, 1.0]);
-        assert_eq!(apply_brush(4, cell), [1.0, 0.0, 1.0, 0.0]);
+        assert_eq!(apply_brush(2, cell), [0.3, 0.2, 1.0, 0.5]);
+        assert_eq!(apply_brush(3, cell), [0.3, 0.2, 0.4, 1.0]);
+        assert_eq!(apply_brush(4, cell), [1.0, 0.0, 0.0, 0.0]);
     }
 
     #[test]

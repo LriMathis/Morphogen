@@ -6,6 +6,7 @@ pub mod optics;
 
 use crate::gpu::profiler::{Pass, Profiler};
 use crate::sim::medium::gpu::Medium;
+use crate::sim::microbes::agents::Trail;
 use crate::sim::world::{World, shader_module};
 
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -164,7 +165,7 @@ impl Microscope {
         target_format: wgpu::TextureFormat,
         world: &World,
         medium: &Medium,
-        trail: &wgpu::Buffer,
+        trail: &Trail,
         width: u32,
         height: u32,
     ) -> Self {
@@ -176,6 +177,16 @@ impl Microscope {
                 sampler_entry(2),
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -246,7 +257,11 @@ impl Microscope {
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: trail.as_entire_binding(),
+                        resource: trail.map.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: trail.bact_color.as_entire_binding(),
                     },
                 ],
             })

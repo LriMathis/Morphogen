@@ -24,3 +24,5 @@ pub const BLOOM_INTENSITY: RangeInclusive<f32> = 0.0..=2.0;
 pub const VIGNETTE: RangeInclusive<f32> = 0.0..=1.0;
 pub const TRAIL_WEIGHT: RangeInclusive<f32> = 0.0005..=0.05;
 pub const BRUSH_RADIUS: RangeInclusive<f32> = 2.0..=64.0;
+pub const MUTATION: RangeInclusive<f32> = 0.0..=0.2;
+pub const MOVE_COST: RangeInclusive<f32> = 0.0..=0.05;

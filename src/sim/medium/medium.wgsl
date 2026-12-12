@@ -5,6 +5,9 @@
 @group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var dst: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(3) var<storage, read> trail: array<f32>;
+@group(0) @binding(4) var<storage, read> consumed: array<u32>; // nutriment mangé par les bactéries
+const CONSUME_SCALE = 4096.0; // = CONSUME_SCALE de bacteria.rs
+const NUTRIENT_DECAY_TICK = 0.003; // = NUTRIENT_DECAY_TICK de gray_scott.rs
 
 // Canaux : r = nutriment, g = toxine, b = morphogène A, a = morphogène B.
 fn load(c: vec2i, size: vec2i) -> vec4f {
@@ -13,7 +16,6 @@ fn load(c: vec2i, size: vec2i) -> vec4f {
 
 // Chimie de gray_scott.rs (step_full).
 const NUTRIENT_DIFFUSION = 0.2;
-const NUTRIENT_RELAX = 0.002;
 const TOXIN_DIFFUSION = 0.1;
 const TOXIN_DECAY = 0.002;
 const TOX_KILL = 0.03;
@@ -35,13 +37,13 @@ fn step_main(@builtin(global_invocation_id) gid: vec3u) {
   let g = center.y;
   let a = center.z;
   let b = center.w;
-  // Feed et élimination locaux : avec R = 1 et G = 0, ce sont exactement f et k.
-  let f = world.f * r;
+  // Feed et élimination locaux (r : excédent de nutriment) : avec r = 0 et G = 0, ce sont exactement f et k.
+  let f = world.f * (1.0 + r);
   let k = world.k + g * TOX_KILL;
   let reaction = a * b * b;
   var na = a + world.dt * (world.da * lap.z - reaction + f * (1.0 - a));
   var nb = b + world.dt * (world.db * lap.w + reaction - (k + f) * b);
-  var nr = r + world.dt * (NUTRIENT_DIFFUSION * lap.x + NUTRIENT_RELAX * (1.0 - r));
+  var nr = r + world.dt * (NUTRIENT_DIFFUSION * lap.x);
   var ng = g + world.dt * (TOXIN_DIFFUSION * lap.y - TOXIN_DECAY * g);
 
   // Couplage inverse : les traces nourrissent B. Avec trail_feed = 0, nb est inchangé à l'identique.
@@ -53,9 +55,9 @@ fn step_main(@builtin(global_invocation_id) gid: vec3u) {
   if (world.brush_active != 0u && distance(vec2f(c), brush) < world.brush_radius) {
     switch world.brush_mode {
       case 0u: { na = 0.5; nb = 0.25; }
-      case 2u: { nr = 2.0; }
+      case 2u: { nr = 1.0; }
       case 3u: { ng = 1.0; }
-      case 4u: { na = 1.0; nb = 0.0; nr = 1.0; ng = 0.0; }
+      case 4u: { na = 1.0; nb = 0.0; nr = 0.0; ng = 0.0; }
       default: {}
     }
   }
@@ -77,7 +79,7 @@ const TOXIN_HALF = 8; // = TOXIN_HALF de patterns.rs
 // init_mode 0 : carré central de demi-côté SEED_HALF (motif du self-test, identique au CPU).
 // init_mode 1 : graines carrées réparties au hasard sur une grille de blocs de 64 px.
 // init_mode 2 : carré central, nutriment en gradient horizontal et carré de toxine (test de la chimie).
-// Partout ailleurs : nutriment R = 1, toxine G = 0.
+// Partout ailleurs : excédent de nutriment R = 0, toxine G = 0.
 @compute @workgroup_size(8, 8)
 fn init_main(@builtin(global_invocation_id) gid: vec3u) {
   let size = vec2i(textureDimensions(dst));
@@ -93,11 +95,25 @@ fn init_main(@builtin(global_invocation_id) gid: vec3u) {
     let local = abs(c % 64 - vec2i(32));
     seeded = hash(vec2u(block)) < 0.2 && local.x < 6 && local.y < 6;
   }
-  var state = select(vec4f(1.0, 0.0, 1.0, 0.0), vec4f(1.0, 0.0, 0.5, 0.25), seeded);
+  var state = select(vec4f(0.0, 0.0, 1.0, 0.0), vec4f(0.0, 0.0, 0.5, 0.25), seeded);
   if (world.init_mode == 2u) {
-    state.x = 1.0 + f32(c.x) / 256.0;
+    state.x = f32(c.x) / 256.0;
     let t = abs(c - size / 2 - vec2i(TOXIN_OFFSET, 0));
     state.y = select(0.0, 1.0, t.x < TOXIN_HALF && t.y < TOXIN_HALF);
   }
   textureStore(dst, c, state);
+}
+
+// Passe nutriment, une fois par tick avant les sous-pas (`nutrient_tick` de gray_scott.rs) : tout ce que les
+// bactéries ont mangé est retiré d'un coup, puis l'excédent décroît relativement. Une soustraction répartie
+// sur les sous-pas, ou un retour vers une valeur de base, serait perdue dans l'arrondi du f16.
+@compute @workgroup_size(8, 8)
+fn nutrient_main(@builtin(global_invocation_id) gid: vec3u) {
+  let size = vec2i(textureDimensions(src));
+  let c = vec2i(gid.xy);
+  if (c.x >= size.x || c.y >= size.y) { return; }
+  var v = textureLoad(src, c, 0);
+  let eaten = f32(consumed[c.y * size.x + c.x]) / CONSUME_SCALE;
+  v.x = max(v.x - eaten, 0.0) * (1.0 - NUTRIENT_DECAY_TICK);
+  textureStore(dst, c, v);
 }
