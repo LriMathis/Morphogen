@@ -139,6 +139,22 @@ pub const TRAIL_WEIGHT: Help = Help {
     text: "Part des traces de Physarum dans l'image : densité colorée en fond clair, objets en contraste de \
            phase et fond noir, canal GFP en fluorescence. Affichage seulement.",
 };
+pub const VIEW: Help = Help {
+    label: "zoom",
+    text: "Grossissement de la vue, de x1 (boîte entière) à x32. Molette : zoom autour du curseur ; glisser au \
+           clic droit : déplacer la vue ; touche 0 : revenir à la boîte entière. Le pinceau suit le zoom. \
+           Maj+molette est réservée au plan focal.",
+};
+pub const VIEW_RESET: Help = Help {
+    label: "vue entière (0)",
+    text: "Revient au zoom x1, centré sur la boîte. Ne change rien à la simulation, seulement à l'observation.",
+};
+pub const BACILLI_ZOOM: Help = Help {
+    label: "bâtonnets dès le zoom",
+    text: "Grossissement à partir duquel chaque bactérie est dessinée en bâtonnet orienté selon son cap, qui \
+           s'allonge vers la division et s'étrangle juste avant. Fondu depuis la moitié de cette valeur ; en \
+           dessous, les bactéries restent une carte de couleur par cellule, moins coûteuse.",
+};
 pub const RAW: Help = Help {
     label: "texture brute",
     text: "Contourne le microscope : palette directe sur B et traces en orange, sans bloom, tonemapping ni \
@@ -240,6 +256,9 @@ pub const SECTIONS: &[(&str, &[Help])] = &[
             BLOOM_INTENSITY,
             VIGNETTE,
             TRAIL_WEIGHT,
+            VIEW,
+            VIEW_RESET,
+            BACILLI_ZOOM,
             RAW,
         ],
     ),
@@ -300,6 +319,9 @@ mod tests {
             "intensité du bloom",
             "vignettage",
             "poids des traces",
+            "zoom",
+            "vue entière (0)",
+            "bâtonnets dès le zoom",
             "texture brute",
             "graine",
             "nouvelle graine",

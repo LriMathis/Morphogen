@@ -49,6 +49,8 @@ pub struct Settings {
     pub move_cost: f32,
     /// Canal de fluorescence des bactéries.
     pub bact_fluo: bool,
+    /// Zoom à partir duquel les bactéries sont des bâtonnets (affichage, hors presets).
+    pub bacilli_zoom: f32,
     pub show_help: bool,
 }
 
@@ -62,6 +64,7 @@ impl Settings {
             raw: current.raw,
             brush_mode: current.brush_mode,
             brush_radius: current.brush_radius,
+            bacilli_zoom: current.bacilli_zoom,
             ..self
         }
     }
@@ -133,6 +136,7 @@ impl Default for Settings {
             mutation: 0.02,
             move_cost: 0.01,
             bact_fluo: true,
+            bacilli_zoom: 8.0,
             show_help: false,
         }
     }
@@ -151,6 +155,10 @@ pub struct Stats {
     pub gpu_compose_ms: f32,
     pub gpu_bloom_ms: f32,
     pub gpu_finish_ms: f32,
+    /// NaN quand la passe est sautée.
+    pub gpu_bacilli_ms: f32,
+    /// Grossissement courant de la vue.
+    pub zoom: f32,
 }
 
 #[derive(Default)]
@@ -169,6 +177,7 @@ pub struct Actions {
     pub refresh_presets: bool,
     pub capture: bool,
     pub bacteria_reset: bool,
+    pub reset_view: bool,
 }
 
 /// État de la fenêtre Expérience (interface seulement, pas enregistré dans les presets).
@@ -302,6 +311,14 @@ pub fn show(
                 ms(stats.gpu_bloom_ms),
                 ms(stats.gpu_finish_ms)
             ));
+            ui.label(format!(
+                "GPU bâtonnets : {}",
+                if stats.gpu_bacilli_ms.is_nan() {
+                    "passe sautée".to_string()
+                } else {
+                    ms(stats.gpu_bacilli_ms)
+                }
+            ));
         });
     egui::Window::new("Physarum")
         .default_pos([12.0, 440.0])
@@ -402,6 +419,21 @@ pub fn show(
                 limits::TRAIL_WEIGHT,
                 &help::TRAIL_WEIGHT,
                 Some(4),
+            );
+            ui.horizontal(|ui| {
+                ui.label(format!("{} : x{:.1}", help::VIEW.label, stats.zoom))
+                    .on_hover_text(help::VIEW.text);
+                actions.reset_view = ui
+                    .button(help::VIEW_RESET.label)
+                    .on_hover_text(help::VIEW_RESET.text)
+                    .clicked();
+            });
+            changed |= slider(
+                ui,
+                &mut s.bacilli_zoom,
+                limits::BACILLI_ZOOM,
+                &help::BACILLI_ZOOM,
+                Some(1),
             );
             changed |= ui
                 .checkbox(&mut s.raw, help::RAW.label)
@@ -562,6 +594,8 @@ mod tests {
                 gpu_compose_ms: 0.0,
                 gpu_bloom_ms: 0.0,
                 gpu_finish_ms: 0.0,
+                gpu_bacilli_ms: f32::NAN,
+                zoom: 1.0,
             };
             let _ = show(ui.ctx(), &mut s, &stats, &mut exp);
         });

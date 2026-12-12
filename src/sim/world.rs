@@ -76,6 +76,13 @@ pub struct WorldParams {
     pub bact_seed_salt: u32,
     pub bact_mutation: f32,
     pub bact_move_cost: f32,
+    // vue (zoom et déplacement, `ui::view`)
+    /// Centre de la vue, en fraction de la boîte.
+    pub view_x: f32,
+    pub view_y: f32,
+    pub view_zoom: f32,
+    /// Zoom à partir duquel les bactéries sont entièrement dessinées en bâtonnets (fondu depuis la moitié).
+    pub bacilli_zoom: f32,
 }
 
 impl WorldParams {
@@ -106,8 +113,16 @@ pub struct World {
 
 impl World {
     pub fn new(device: &wgpu::Device) -> Self {
+        // Vue entière par défaut : un zoom nul diviserait par zéro dans la composition.
+        let params = WorldParams {
+            view_x: 0.5,
+            view_y: 0.5,
+            view_zoom: 1.0,
+            bacilli_zoom: 8.0,
+            ..WorldParams::default()
+        };
         Self {
-            params: WorldParams::default(),
+            params,
             buffer: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("world"),
                 size: std::mem::size_of::<WorldParams>() as u64,

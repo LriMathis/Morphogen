@@ -66,7 +66,8 @@ src/
     medium/                Gray-Scott, nutriment et toxine : référence CPU (gray_scott.rs), presets, motifs, gpu.rs + medium.wgsl
     microbes/              Physarum : référence CPU (physarum.rs), agents.rs + agents.wgsl (agents et traces)
   render/
-    post/                  microscope : optics.rs (référence CPU), compose, bloom, finish (.wgsl)
+    bacillus.rs            forme d'une bactérie en bâtonnet (référence CPU de bacilli.wgsl)
+    post/                  microscope : optics.rs (référence CPU), density, bacilli_cull, bacilli, compose, bloom, finish (.wgsl)
   experiment/
     preset.rs              presets texte « clé = valeur » (lecture, écriture, validation)
     limits.rs              plages des réglages, partagées par le panneau et les presets
@@ -76,6 +77,7 @@ src/
     panel.rs               panneau egui (réglages, fenêtres Physarum, Microscope, Expérience)
     help.rs                aide des réglages (infobulles et fenêtre d'aide)
     brush.rs               pinceau
+    view.rs                vue : zoom et déplacement (fonctions pures, reproduites par les shaders)
 presets/                   presets de référence (*.morpho)
 ```
 
@@ -204,6 +206,14 @@ est rebasée sur `main` après la fusion de la précédente, avant la relecture 
 - Fait quand : `cargo test` passe ; des bactéries ensemencées croissent sur le nutriment et meurent dans la toxine ; les lignées
   colorées sont visibles ; moins de 4 ms GPU pour 1 M de bactéries.
 
+### Étape 5b : Zoom et bactéries en bâtonnets
+- Objectif : zoomer jusqu'à voir des individus, prérequis des cellules de tissu de l'étape 6.
+- Livrables : vue (molette autour du curseur de x1 à x32, glisser au clic droit, touche 0) et pinceau qui la suit ; bactéries
+  dessinées en bacilles orientés (allongement vers la division, étranglement juste avant) par instances triées sur GPU et
+  dessin indirect ; fondu avec la carte par cellule ; référence CPU de la vue et de la forme testée.
+- Fait quand : `cargo test` passe ; le self-test compare les bâtonnets au raster CPU ; à x16, on voit des bâtonnets dans les
+  4 modes ; post-traitement sous 2 ms à 1440p avec 1 M de bactéries.
+
 ### Étape 6 : Grille spatiale et tissus
 - Objectif : un organisme qui pousse depuis une cellule souche.
 - Livrables : grille spatiale reconstruite à chaque pas (comptage atomique, préfixe parallèle, dispersion) ; répulsion entre
@@ -284,3 +294,12 @@ Automates cellulaires neuronaux (Growing NCA) ; Lenia ; monde 3D en tranches.
 - 11/12 : consommation et décroissance du nutriment dans une passe par tick, avant les sous-pas, et décroissance relative : un retour vers 1 ou une soustraction répartie sur les sous-pas étaient perdus dans l'arrondi du f16 (origine : relecture de l'étape 5, confirmée par un contrôle f16 du self-test). Sur la RTX 4070, l'écriture f16 tronque vers zéro : environ 6e-4 de perte relative par tick en plus, mesurée et tolérée par ce contrôle.
 - 11/12 : limites connues des bactéries : plusieurs bactéries d'une même cellule mangent chacune `efficacité x excédent` sans partage, et à capacité pleine l'ordre des divisions (donc la reproductibilité au bit près) dépend de l'ordre d'exécution du GPU (origine : relecture de l'étape 5).
 - 11/12 : la répulsion entre bactéries est reportée à l'étape 6, avec la grille spatiale qu'elle partage avec les tissus (origine : plan de l'étape 5).
+- 12/12 : étape 5b ajoutée avant l'étape 6 : zoom et bactéries en bâtonnets, car à la vue entière une bactérie n'est qu'un point d'un pixel (origine : retour de l'utilisateur, « les bactéries sont des petits points »).
+- 12/12 : bâtonnets dessinés par instances dans une texture à la taille de l'écran (couleur de lignée x intensité), que la composition lit comme les bactéries de la carte par cellule : les 4 modes en profitent sans code propre ; sous la moitié du seuil de zoom, la passe est sautée (origine : plan de l'étape 5b).
+- 12/12 : une passe de tri dresse la liste des bactéries visibles (compteur atomique, dispatch indirect sur `high_water`) et le dessin indirect n'instancie qu'elle ; la passe des bâtonnets est ensuite limitée par le remplissage, environ 0,6 ms pour 1 M de bactéries réparties dans la boîte (origine : mesure de l'étape 5b).
+- 12/12 : carte de densité rgba32float calculée une fois par frame et lue par `textureGather` dans les voisinages du contraste de phase et du fond noir : la phase passe de 2,56 à 0,72 ms à 1440p (elle dépassait déjà le budget avant l'étape 5b) ; f32 et non f16, car le f16 portait l'écart de parité à 2 niveaux, la limite de tolérance (origine : mesure de l'étape 5b).
+- 12/12 : les voisins du contraste de phase lisent les bactéries dans la carte par cellule même au fort zoom, le centre gardant les bâtonnets : le halo de phase est basse fréquence, et 25 lectures de la texture des bâtonnets par pixel coûtaient 0,8 ms (origine : mesure de l'étape 5b).
+- 12/12 : la vue n'est pas enregistrée dans les presets (observation, pas expérience), ni le seuil des bâtonnets (origine : plan de l'étape 5b).
+- 12/12 : en fond noir, le gradient des bâtonnets se prend à un pas de 0,15 cellule (au moins un pixel) et celui de la carte à une cellule : au pas d'une cellule, un bâtonnet large d'une cellule donnait deux silhouettes décalées (origine : relecture de l'étape 5b, confirmée sur un rendu).
+- 12/12 : seuil des bâtonnets au moins x4 : le fondu commence à la moitié, et plus bas presque toute la boîte serait dessinée en bâtonnets (origine : relecture de l'étape 5b).
+- 12/12 : limite connue : un bâtonnet à cheval sur le bord de la boîte n'est dessiné que d'un côté (pas de repli torique), alors que la carte par cellule se replie ; visible seulement avec la vue collée au bord (origine : relecture de l'étape 5b).

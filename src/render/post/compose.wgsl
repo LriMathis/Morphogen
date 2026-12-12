@@ -4,6 +4,10 @@
 @group(0) @binding(2) var samp: sampler;
 @group(0) @binding(3) var<storage, read> trail: array<f32>;
 @group(0) @binding(4) var<storage, read> bact_color: array<u32>; // 3 par cellule, virgule fixe
+@group(0) @binding(5) var bacilli: texture_2d<f32>; // bactéries en bâtonnets (bacilli.wgsl), à l'écran
+@group(0) @binding(6) var clamp_samp: sampler;
+@group(0) @binding(7) var density_map: texture_2d<f32>; // density.wgsl : r = B + traces, g = bactéries
+@group(0) @binding(8) var nearest_samp: sampler; // non filtrant, Repeat : pour textureGather
 
 // Constantes d'optics.rs.
 const LIGHT = vec3f(1.0, 0.97, 0.92);
@@ -24,28 +28,110 @@ const BACT_DENSITY = 0.3;
 const FLUO_BACT = 0.6;
 const COLOR_SCALE = 256.0;
 
-// Traces : plus proche cellule, repli torique comme l'adressage Repeat de l'échantillonneur.
-fn trail_at(uv: vec2f) -> f32 {
-  let size = i32(textureDimensions(state).x);
-  let c = ((vec2i(floor(uv * f32(size))) % size) + size) % size;
-  return trail[u32(c.y * size + c.x)];
+fn cell_index(c: vec2i, size: i32) -> u32 {
+  let w = ((c % size) + size) % size; // repli torique, comme l'adressage Repeat de l'échantillonneur
+  return u32(w.y * size + w.x);
 }
 
-// Couleur cumulée des bactéries de la cellule, en unités de bactérie (`Sample::bact`).
-fn bact_at(uv: vec2f) -> vec3f {
-  let size = i32(textureDimensions(state).x);
-  let c = ((vec2i(floor(uv * f32(size))) % size) + size) % size;
-  let base = u32(c.y * size + c.x) * 3u;
+fn trail_cell(c: vec2i, size: i32) -> f32 {
+  return trail[cell_index(c, size)];
+}
+
+fn bact_cell(c: vec2i, size: i32) -> vec3f {
+  let base = cell_index(c, size) * 3u;
   return vec3f(f32(bact_color[base]), f32(bact_color[base + 1u]), f32(bact_color[base + 2u])) / COLOR_SCALE;
+}
+
+// Interpolation bilinéaire, comme l'échantillonnage du milieu : grossie, une cellule couvre plusieurs
+// pixels et ne fait pas de gros carrés. Au centre d'une cellule (self-test), la valeur est exacte.
+fn trail_at(uv: vec2f) -> f32 {
+  let size = i32(textureDimensions(state).x);
+  let p = uv * f32(size) - 0.5;
+  let c = vec2i(floor(p));
+  let f = p - floor(p);
+  let top = mix(trail_cell(c, size), trail_cell(c + vec2i(1, 0), size), f.x);
+  let bottom = mix(trail_cell(c + vec2i(0, 1), size), trail_cell(c + vec2i(1, 1), size), f.x);
+  return mix(top, bottom, f.y);
+}
+
+// Carte de couleur des bactéries par cellule, en unités de bactérie (`Sample::bact`).
+fn bact_map(uv: vec2f) -> vec3f {
+  let size = i32(textureDimensions(state).x);
+  let p = uv * f32(size) - 0.5;
+  let c = vec2i(floor(p));
+  let f = p - floor(p);
+  let top = mix(bact_cell(c, size), bact_cell(c + vec2i(1, 0), size), f.x);
+  let bottom = mix(bact_cell(c + vec2i(0, 1), size), bact_cell(c + vec2i(1, 1), size), f.x);
+  return mix(top, bottom, f.y);
+}
+
+// Part des bâtonnets dans le rendu des bactéries : 0 jusqu'à la moitié de `bacilli_zoom`, 1 au-delà.
+fn bacilli_fade() -> f32 {
+  return smooth_step(0.5 * world.bacilli_zoom, world.bacilli_zoom, world.view_zoom);
+}
+
+// Position dans la boîte vers coordonnées d'écran (0 à 1) : inverse de la vue (`ui::view`).
+fn box_to_view(suv: vec2f) -> vec2f {
+  return (suv - vec2f(world.view_x, world.view_y)) * world.view_zoom / vec2f(world.aspect_x, world.aspect_y) + 0.5;
+}
+
+// Bactéries sous `uv` : carte par cellule, bâtonnets, ou fondu des deux.
+fn bact_at(uv: vec2f) -> vec3f {
+  let fade = bacilli_fade();
+  var c = vec3f(0.0);
+  if (fade < 1.0) {
+    c = bact_map(uv) * (1.0 - fade);
+  }
+  if (fade > 0.0) {
+    c += textureSampleLevel(bacilli, clamp_samp, box_to_view(uv), 0.0).rgb * fade;
+  }
+  return c;
 }
 
 fn amount(c: vec3f) -> f32 {
   return max(c.r, max(c.g, c.b));
 }
 
-fn density_at(uv: vec2f) -> f32 {
-  return textureSampleLevel(state, samp, uv, 0.0).w + trail_at(uv) * world.trail_weight
-    + amount(bact_at(uv)) * BACT_DENSITY;
+// Carte de densité en bilinéaire, canal `channel` : un `textureGather` donne les 4 texels voisins. Le point
+// de lecture est le coin commun des 4 texels, loin de toute ambiguïté d'arrondi ; les poids sont calculés
+// ici, exacts au centre d'une cellule (poids 0 ou 1, comme la référence CPU).
+fn density_map_at(uv: vec2f, full: bool) -> f32 {
+  let size = f32(textureDimensions(density_map).x);
+  let p = uv * size - 0.5;
+  let i = floor(p);
+  let f = p - i;
+  let corner = (i + 1.0) / size;
+  // Composantes de textureGather : w = (i, j), z = (i + 1, j), x = (i, j + 1), y = (i + 1, j + 1).
+  var t: vec4f;
+  if (full) {
+    t = textureGather(0, density_map, nearest_samp, corner);
+  } else {
+    t = textureGather(1, density_map, nearest_samp, corner);
+  }
+  return mix(mix(t.w, t.z, f.x), mix(t.x, t.y, f.x), f.y);
+}
+
+// Fond noir : densité de la carte (pas d'une cellule) et des bâtonnets (pas fin), séparément.
+fn map_density_at(uv: vec2f, fade: f32) -> f32 {
+  if (fade <= 0.0) {
+    return density_map_at(uv, true);
+  }
+  if (fade >= 1.0) {
+    return density_map_at(uv, false);
+  }
+  return mix(density_map_at(uv, true), density_map_at(uv, false), fade);
+}
+
+fn rods_density_at(uv: vec2f) -> f32 {
+  return amount(textureSampleLevel(bacilli, clamp_samp, box_to_view(uv), 0.0).rgb) * BACT_DENSITY;
+}
+
+// Pas du gradient des bâtonnets, en unités de boîte : 0,15 cellule (l'épaisseur d'une membrane), au moins
+// un pixel. Au pas d'une cellule, un bâtonnet large d'une cellule donnerait deux silhouettes décalées.
+const ROD_EDGE_CELLS: f32 = 0.15;
+fn rod_step() -> f32 {
+  let pixel = world.aspect_x / (world.view_zoom * world.screen_w);
+  return max(pixel, ROD_EDGE_CELLS / f32(textureDimensions(state).x));
 }
 
 fn palette(t: f32) -> vec3f {
@@ -58,7 +144,9 @@ fn palette(t: f32) -> vec3f {
 @fragment
 fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let uv = pos.xy / vec2f(world.screen_w, world.screen_h);
-  let suv = (uv - 0.5) * vec2f(world.aspect_x, world.aspect_y) + 0.5;
+  // Vue (`ui::view::screen_to_box`) : à la vue entière, (uv - 0.5) x aspect + 0.5 comme optics.rs.
+  let suv = (uv - 0.5) * vec2f(world.aspect_x, world.aspect_y) / world.view_zoom
+    + vec2f(world.view_x, world.view_y);
   if (any(suv < vec2f(0.0)) || any(suv > vec2f(1.0))) {
     return vec4f(0.0, 0.0, 0.0, 1.0); // hors de la boîte : noir de l'oculaire
   }
@@ -79,15 +167,24 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
       var sum = 0.0;
       for (var dy = -2; dy <= 2; dy++) {
         for (var dx = -2; dx <= 2; dx++) {
-          sum += density_at(suv + vec2f(f32(dx), f32(dy)) * texel);
+          // Voisins : bactéries de la carte par cellule, même au fort zoom. Le halo de phase est un effet
+          // basse fréquence ; le centre garde les bâtonnets nets. Une seule lecture par voisin.
+          sum += density_map_at(suv + vec2f(f32(dx), f32(dy)) * texel, true);
         }
       }
       let shift = PHASE_K * (sum / 25.0 - (b + t * w + amount(bact) * BACT_DENSITY));
       color = max(PHASE_GRAY + shift, vec3f(0.0));
     }
     case 2u: { // fond noir
-      let gx = (density_at(suv + vec2f(texel, 0.0)) - density_at(suv - vec2f(texel, 0.0))) * 0.5;
-      let gy = (density_at(suv + vec2f(0.0, texel)) - density_at(suv - vec2f(0.0, texel))) * 0.5;
+      // Même formule que optics.rs ; les bâtonnets, s'ils sont visibles, au pas fin (`rod_step`).
+      let fade = bacilli_fade();
+      var gx = (map_density_at(suv + vec2f(texel, 0.0), fade) - map_density_at(suv - vec2f(texel, 0.0), fade)) * 0.5;
+      var gy = (map_density_at(suv + vec2f(0.0, texel), fade) - map_density_at(suv - vec2f(0.0, texel), fade)) * 0.5;
+      if (fade > 0.0) {
+        let h = rod_step();
+        gx += fade * (rods_density_at(suv + vec2f(h, 0.0)) - rods_density_at(suv - vec2f(h, 0.0))) * 0.5;
+        gy += fade * (rods_density_at(suv + vec2f(0.0, h)) - rods_density_at(suv - vec2f(0.0, h))) * 0.5;
+      }
       color = DARK_COLOR * (sqrt(gx * gx + gy * gy) * DARK_K);
     }
     case 3u: { // fluorescence

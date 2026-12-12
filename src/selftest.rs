@@ -20,7 +20,8 @@
 use crate::experiment::{apply_settings, preset};
 use crate::gpu::context::{Gpu, create_instance};
 use crate::gpu::profiler::Profiler;
-use crate::render::post::{Microscope, optics};
+use crate::render::bacillus;
+use crate::render::post::{Bacilli, Microscope, Sources, optics};
 use crate::sim::medium::gpu::{InitMode, Medium};
 use crate::sim::medium::gray_scott::{
     Fields, FieldsMut, apply_brush, feed_trail, nutrient_tick, step_full,
@@ -31,14 +32,17 @@ use crate::sim::medium::patterns::{
 };
 use crate::sim::microbes::agents::{Agents, Trail};
 use crate::sim::microbes::bacteria::{
-    BacteriaParams, Bacterium, CAPACITY, CONSUME_SCALE, Fate, divide, seed, step_bacterium,
+    BacteriaParams, Bacterium, CAPACITY, CONSUME_SCALE, DEFAULT_GENOME, Fate, HUE, divide, gene,
+    seed, step_bacterium, traits, with_gene,
 };
 use crate::sim::microbes::bacteria_gpu::Bacteria;
 use crate::sim::microbes::physarum::{
     JONES, cell, diffuse_decay, in_seed_range, perceived, rand01, step_agent, to_fixed, wrap,
 };
 use crate::sim::world::{BrushMode, World};
+use crate::ui::brush::contain_aspect;
 use crate::ui::panel::Settings;
+use crate::ui::view::{View, clamp_view, screen_to_box, screen_to_sim};
 
 /// Parité de formule en f32 : 200 pas donnent environ 1.7e-6 sur la RTX 4070.
 pub const TOLERANCE_F32: f32 = 1e-4;
@@ -273,6 +277,26 @@ fn run_inner() -> Result<bool, String> {
         );
     }
 
+    for (mode, fade, name) in [
+        (optics::BRIGHTFIELD, false, "fond clair"),
+        (optics::PHASE, false, "contraste de phase"),
+        (optics::DARKFIELD, false, "fond noir"),
+        (optics::FLUORESCENCE, false, "fluorescence"),
+        (optics::PHASE, true, "contraste de phase en fondu"),
+        (optics::DARKFIELD, true, "fond noir en fondu"),
+    ] {
+        let error = compare_post_zoomed(&gpu, mode, fade)?;
+        let ok = error <= TOLERANCE_POST;
+        post_ok &= ok;
+        println!(
+            "[{}] microscope zoomé x{ZOOMED_POST}, {name} (écran {}x{}, vue au bord de la boîte) : écart max \
+             {error} niveau(x) (tolérance {TOLERANCE_POST})",
+            verdict(ok),
+            ZOOMED_SCREEN[0],
+            ZOOMED_SCREEN[1],
+        );
+    }
+
     let (bloom, level0) = compare_post(&gpu, optics::BRIGHTFIELD, all, TEST_BLOOM)?;
     let bloom_ok = bloom <= TOLERANCE_POST && level0 < TOLERANCE_BLOOM;
     println!(
@@ -365,7 +389,23 @@ fn run_inner() -> Result<bool, String> {
         },
     );
 
-    let passed = tick_ok
+    let bacilli = compare_bacilli(&gpu)?;
+    let bacilli_ok = bacilli.max_error < TOLERANCE_BACILLI
+        && bacilli.covered > MIN_BACILLI_PIXELS
+        && bacilli.drawn == bacilli.expected;
+    println!(
+        "[{}] bâtonnets (5 bactéries dont 1 au bord et 1 hors champ, écran 3:2, zoom x{BACILLI_ZOOM}, vue \
+         décentrée) : écart max {:.3e} (tolérance {TOLERANCE_BACILLI:.0e}), {} pixels couverts (attendu plus de \
+         {MIN_BACILLI_PIXELS}), {} instance(s) retenue(s) par le tri (attendu {})",
+        verdict(bacilli_ok),
+        bacilli.max_error,
+        bacilli.covered,
+        bacilli.drawn,
+        bacilli.expected,
+    );
+
+    let passed = bacilli_ok
+        && tick_ok
         && birth_ok
         && nutrient_ok
         && pool_ok
@@ -385,6 +425,122 @@ fn run_inner() -> Result<bool, String> {
         if passed { "RÉUSSI" } else { "ÉCHEC" }
     );
     Ok(passed)
+}
+
+/// Bâtonnets : écart toléré en unités de bactérie (arrondi f16 d'une intensité jusqu'à 1,3 et sommes de
+/// bactéries qui se chevauchent), et pixels couverts au minimum (sinon la comparaison ne vaut rien).
+const TOLERANCE_BACILLI: f32 = 1e-2;
+const MIN_BACILLI_PIXELS: usize = 2000;
+const BACILLI_ZOOM: f32 = 16.0;
+/// Écran non carré (3:2) : vérifie la division par le rapport d'aspect dans le tri et le dessin.
+const BACILLI_SCREEN: [u32; 2] = [192, 128];
+
+struct BacilliOutcome {
+    max_error: f32,
+    covered: usize,
+    /// Instances retenues par le tri, et attendues.
+    drawn: u32,
+    expected: u32,
+}
+
+/// Dessine des bactéries connues par le tri et la passe des bâtonnets, sur un écran non carré, sous une vue
+/// zoomée et décentrée, et compare chaque pixel au raster CPU de `bacillus.rs`. Trois sont au milieu du
+/// champ (courte, longue, en cours d'étranglement), une est à cheval sur son bord droit, une est hors champ :
+/// le tri doit en retenir quatre.
+fn compare_bacilli(gpu: &Gpu) -> Result<BacilliOutcome, String> {
+    let n = SELF_TEST_SIZE as u32;
+    let (sw, sh) = (BACILLI_SCREEN[0], BACILLI_SCREEN[1]);
+    let view = View {
+        center: [0.49, 0.5],
+        zoom: BACILLI_ZOOM,
+    };
+    let mut world = World::new(&gpu.device);
+    {
+        let w = world.edit();
+        [w.aspect_x, w.aspect_y] = contain_aspect(sw, sh);
+        [w.screen_w, w.screen_h] = [sw as f32, sh as f32];
+        [w.view_x, w.view_y] = view.center;
+        w.view_zoom = view.zoom;
+    }
+    world.upload(&gpu.queue);
+    let trail = Trail::new(&gpu.device, n);
+    let medium = Medium::new(&gpu.device, n, &world, &trail);
+    let mut bacteria = Bacteria::new(&gpu.device, &world, &medium, &trail);
+    let division = traits(DEFAULT_GENOME).division;
+    let bacterium = |pos, angle, progress: f32, hue| Bacterium {
+        pos,
+        angle,
+        energy: progress * division,
+        genome: with_gene(DEFAULT_GENOME, HUE, hue),
+        memory: 0.0,
+    };
+    let population = [
+        bacterium([60.5, 62.0], 0.3, 0.3, 0),
+        bacterium([63.8, 63.2], 1.2, 0.7, 5),
+        bacterium([61.9, 65.6], -0.5, 0.97, 10),
+        // Champ : x de 56,7 à 68,7, y de 60 à 68 (écran 3:2, zoom 16, centre 62,72 ; 64).
+        bacterium([68.2, 66.0], 0.1, 0.9, 3),
+        bacterium([100.0, 30.0], 0.0, 0.5, 7),
+    ];
+    let expected = 4;
+    bacteria.upload(&gpu.queue, &population, &[1, 2, 3, 4, 5]);
+    let microscope = Microscope::new(
+        &gpu.device,
+        wgpu::TextureFormat::Rgba8Unorm,
+        Sources {
+            world: &world,
+            medium: &medium,
+            trail: &trail,
+            bacteria: &bacteria,
+        },
+        sw,
+        sh,
+    );
+    let profiler = Profiler::new(&gpu.device, &gpu.queue, false);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    microscope.encode_bacilli(&mut encoder, Bacilli::Draw, &profiler);
+    gpu.queue.submit([encoder.finish()]);
+    let texels = read_texture(gpu, microscope.bacilli_texture(), 8)?;
+    let texels: &[u16] = bytemuck::cast_slice(&texels);
+    let args = read_buffer(gpu, microscope.bacilli_draw_args())?;
+    let drawn = bytemuck::cast_slice::<u8, u32>(&args)[1];
+
+    let pixel = n as f32 / (sw.min(sh) as f32 * view.zoom);
+    let mut max_error = 0.0f32;
+    let mut covered = 0;
+    for y in 0..sh {
+        for x in 0..sw {
+            let (sx, sy) = screen_to_sim(x as f32 + 0.5, y as f32 + 0.5, sw, sh, n, view);
+            let mut want = [0.0f32; 4];
+            for b in &population {
+                let s = bacillus::shape(b.energy, traits(b.genome).division);
+                let k = bacillus::intensity(
+                    bacillus::sdf(bacillus::to_local([sx, sy], b.pos, b.angle), &s),
+                    pixel,
+                );
+                let hue = bacillus::hue_rgb(f32::from(gene(b.genome, HUE) as u8) / 15.0);
+                for c in 0..3 {
+                    want[c] += hue[c] * k;
+                }
+                want[3] += k;
+            }
+            let i = (y * sw + x) as usize * 4;
+            let got: [f32; 4] =
+                std::array::from_fn(|c| half::f16::from_bits(texels[i + c]).to_f32());
+            if got[3] > 0.0 {
+                covered += 1;
+            }
+            for c in 0..4 {
+                max_error = max_error.max((got[c] - want[c]).abs());
+            }
+        }
+    }
+    Ok(BacilliOutcome {
+        max_error,
+        covered,
+        drawn,
+        expected,
+    })
 }
 
 fn verdict(ok: bool) -> &'static str {
@@ -828,6 +984,199 @@ fn read_texture(gpu: &Gpu, texture: &wgpu::Texture, texel_bytes: u32) -> Result<
     read_buffer(gpu, &buffer)
 }
 
+/// Composition zoomée : grossissement et écran non carré, cellules interpolées.
+const ZOOMED_POST: f32 = 2.5;
+const ZOOMED_SCREEN: [u32; 2] = [192, 128];
+
+/// Valeur bilinéaire et torique d'un champ par cellule, comme compose.wgsl : `mix` de WGSL, poids calculés
+/// depuis `p = suv x n - 0.5`.
+fn bilinear(n: usize, suv: [f32; 2], at: impl Fn(usize) -> f32) -> f32 {
+    let p = suv.map(|v| v * n as f32 - 0.5);
+    let i = p.map(f32::floor);
+    let f = [p[0] - i[0], p[1] - i[1]];
+    let cell = |dx: i32, dy: i32| {
+        let x = (i[0] as i32 + dx).rem_euclid(n as i32) as usize;
+        let y = (i[1] as i32 + dy).rem_euclid(n as i32) as usize;
+        at(y * n + x)
+    };
+    let mix = |a: f32, b: f32, t: f32| a * (1.0 - t) + b * t;
+    mix(
+        mix(cell(0, 0), cell(1, 0), f[0]),
+        mix(cell(0, 1), cell(1, 1), f[0]),
+        f[1],
+    )
+}
+
+/// Rend un mode sous une vue zoomée (x2,5) et décentrée jusqu'au bord de la boîte (repli torique de
+/// l'interpolation), sur un écran 3:2, et compare à une référence CPU : `optics::compose` appliqué aux
+/// valeurs interpolées comme le fait compose.wgsl (centre bilinéaire, voisins lus dans la carte de densité).
+/// `fade` : fondu des bâtonnets à mi-course, texture des bâtonnets vide ; la carte par cellule compte pour
+/// moitié au centre, et le fond noir mélange densité complète et densité sans bactéries.
+fn compare_post_zoomed(gpu: &Gpu, mode: u32, fade_case: bool) -> Result<u8, String> {
+    let n = SELF_TEST_SIZE;
+    let size = n as u32;
+    let [sw, sh] = ZOOMED_SCREEN;
+    let view = clamp_view(
+        View {
+            center: [0.3, 0.9],
+            zoom: ZOOMED_POST,
+        },
+        sw,
+        sh,
+    );
+    let look = optics::Look {
+        mode,
+        fluo_mask: optics::DAPI | optics::GFP | optics::RFP | optics::BACT,
+        trail_weight: 0.02,
+    };
+    let (exposure, vignette) = (1.3, 0.25);
+    // fade = smoothstep(0.5 z, z, zoom) vaut 1/2 pour zoom = 0.75 z ; sinon le seuil le plus haut (fade nul).
+    let bacilli_zoom = if fade_case { ZOOMED_POST / 0.75 } else { 32.0 };
+    let fade = {
+        let t = ((ZOOMED_POST - 0.5 * bacilli_zoom) / (0.5 * bacilli_zoom)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let mut world = World::new(&gpu.device);
+    {
+        let w = world.edit();
+        w.set_medium(&self_test_params());
+        w.init_mode = InitMode::CenterSquare as u32;
+        w.mode = look.mode;
+        w.fluo_mask = look.fluo_mask;
+        w.trail_weight = look.trail_weight;
+        w.exposure = exposure;
+        w.bloom_threshold = 0.5;
+        w.bloom_knee = 0.25;
+        w.bloom_intensity = 0.0;
+        w.vignette = vignette;
+        [w.aspect_x, w.aspect_y] = contain_aspect(sw, sh);
+        [w.screen_w, w.screen_h] = [sw as f32, sh as f32];
+        [w.view_x, w.view_y] = view.center;
+        w.view_zoom = view.zoom;
+        w.bacilli_zoom = bacilli_zoom;
+    }
+    world.upload(&gpu.queue);
+    let trail_buffers = Trail::new(&gpu.device, size);
+    let trail = noise(n * n, 17, 60.0);
+    gpu.queue
+        .write_buffer(&trail_buffers.map, 0, bytemuck::cast_slice(&trail));
+    let bact_color: Vec<u32> = noise(n * n * 3, 23, 3.0)
+        .iter()
+        .map(|v| (v * optics::COLOR_SCALE) as u32)
+        .collect();
+    gpu.queue.write_buffer(
+        &trail_buffers.bact_color,
+        0,
+        bytemuck::cast_slice(&bact_color),
+    );
+    let mut medium = Medium::new(&gpu.device, size, &world, &trail_buffers);
+    let bacteria = Bacteria::new(&gpu.device, &world, &medium, &trail_buffers);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let microscope = Microscope::new(
+        &gpu.device,
+        format,
+        Sources {
+            world: &world,
+            medium: &medium,
+            trail: &trail_buffers,
+            bacteria: &bacteria,
+        },
+        sw,
+        sh,
+    );
+    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("selftest-post-zoomed"),
+        size: wgpu::Extent3d {
+            width: sw,
+            height: sh,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let profiler = Profiler::new(&gpu.device, &gpu.queue, false);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    medium.encode(&mut encoder, POST_STEPS, None);
+    // En fondu, la composition lit la texture des bâtonnets : vidée (aucune bactérie vivante).
+    let bacilli = if fade_case {
+        Bacilli::Clear
+    } else {
+        Bacilli::Skip
+    };
+    microscope.encode(
+        &mut encoder,
+        &target.create_view(&Default::default()),
+        medium.current,
+        bacilli,
+        &profiler,
+    );
+    gpu.queue.submit([encoder.finish()]);
+
+    let state = read_texture(gpu, medium.current_texture(), 8)?;
+    let state: &[u16] = bytemuck::cast_slice(&state);
+    let channel = |i: usize, c: usize| half::f16::from_bits(state[i * 4 + c]).to_f32();
+    let bact = |i: usize, c: usize| bact_color[i * 3 + c] as f32 / optics::COLOR_SCALE;
+    let cell = |i: usize| optics::Sample {
+        a: channel(i, 2),
+        b: channel(i, 3),
+        trail: trail[i],
+        bact: [0, 1, 2].map(|c| bact(i, c)),
+    };
+    // Carte de densité (density.wgsl) : complète, et sans les bactéries.
+    let full = |i: usize| optics::density(cell(i), look.trail_weight);
+    let base = |i: usize| channel(i, 3) + trail[i] * look.trail_weight;
+    let image = read_texture(gpu, &target, 4)?;
+    let texel = 1.0 / n as f32;
+    let mut max_error = 0u8;
+    for y in 0..sh {
+        for x in 0..sw {
+            let suv = screen_to_box(x as f32 + 0.5, y as f32 + 0.5, sw, sh, view);
+            let center = optics::Sample {
+                a: bilinear(n, suv, |i| channel(i, 2)),
+                b: bilinear(n, suv, |i| channel(i, 3)),
+                trail: bilinear(n, suv, |i| trail[i]),
+                bact: [0, 1, 2].map(|c| bilinear(n, suv, |i| bact(i, c)) * (1.0 - fade)),
+            };
+            let d_at = |dx: i32, dy: i32| {
+                let p = [suv[0] + dx as f32 * texel, suv[1] + dy as f32 * texel];
+                let f = bilinear(n, p, full);
+                if mode == optics::PHASE || fade <= 0.0 {
+                    f
+                } else {
+                    let m = bilinear(n, p, base);
+                    f * (1.0 - fade) + m * fade
+                }
+            };
+            let scene =
+                optics::compose(&look, center, d_at).map(|v| half::f16::from_f32(v).to_f32());
+            let radius = 0.5 * sw.min(sh) as f32;
+            let r = ((x as f32 + 0.5 - 0.5 * sw as f32).powi(2)
+                + (y as f32 + 0.5 - 0.5 * sh as f32).powi(2))
+            .sqrt()
+                / radius;
+            let expected = optics::finish(
+                scene,
+                [0.0; 3],
+                0.0,
+                exposure,
+                optics::vignette(r, vignette),
+                false,
+            );
+            let i = (y * sw + x) as usize;
+            for c in 0..3 {
+                let want = (expected[c] * 255.0).round() as i32;
+                let got = i32::from(image[i * 4 + c]);
+                max_error = max_error.max((want - got).unsigned_abs().min(255) as u8);
+            }
+        }
+    }
+    Ok(max_error)
+}
+
 /// Rend un mode du microscope sur SELF_TEST_SIZE² pixels (une cellule par pixel) et renvoie l'écart
 /// maximal, en niveaux de 8 bits, avec la référence CPU appliquée à l'état réel du milieu.
 ///
@@ -887,12 +1236,16 @@ fn compare_post(gpu: &Gpu, mode: u32, fluo_mask: u32, bloom: f32) -> Result<(u8,
     );
     let mut medium = Medium::new(&gpu.device, size, &world, &trail_buffers);
     let format = wgpu::TextureFormat::Rgba8Unorm;
+    let bacteria = Bacteria::new(&gpu.device, &world, &medium, &trail_buffers);
     let microscope = Microscope::new(
         &gpu.device,
         format,
-        &world,
-        &medium,
-        &trail_buffers,
+        Sources {
+            world: &world,
+            medium: &medium,
+            trail: &trail_buffers,
+            bacteria: &bacteria,
+        },
         size,
         size,
     );
@@ -919,6 +1272,7 @@ fn compare_post(gpu: &Gpu, mode: u32, fluo_mask: u32, bloom: f32) -> Result<(u8,
         &mut encoder,
         &target.create_view(&Default::default()),
         medium.current,
+        Bacilli::Skip,
         &profiler,
     );
     gpu.queue.submit([encoder.finish()]);
