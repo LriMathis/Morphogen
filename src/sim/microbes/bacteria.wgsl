@@ -17,6 +17,7 @@ struct Counters {
 @group(0) @binding(6) var<storage, read_write> consumed: array<atomic<u32>>;
 @group(0) @binding(7) var<storage, read_write> color: array<atomic<u32>>; // 3 par cellule
 @group(0) @binding(8) var medium: texture_2d<f32>;
+@group(0) @binding(9) var<storage, read_write> push: array<vec2f>; // répulsion (bacteria_push.wgsl)
 
 const TAU: f32 = 6.28318530717958647;
 const PI: f32 = 3.14159265358979324;
@@ -26,6 +27,10 @@ const CHEMO_GAIN: f32 = 50.0;       // = CHEMO_GAIN
 const CONSUME_SCALE: f32 = 4096.0;  // = CONSUME_SCALE
 const DEFAULT_GENOME: u32 = 0x88888888u;
 const COLOR_SCALE: f32 = 256.0;     // = optics::COLOR_SCALE
+const RADIUS: f32 = 0.5;            // = RADIUS, HALF_LEN_MIN, HALF_LEN_GROWTH, GROWTH_START
+const HALF_LEN_MIN: f32 = 0.5;
+const HALF_LEN_GROWTH: f32 = 1.0;
+const GROWTH_START: f32 = 0.4;
 
 fn wrapf(v: f32, size: f32) -> f32 {
   let r = v - size * floor(v / size);
@@ -120,7 +125,8 @@ fn update(@builtin(global_invocation_id) gid: vec3u) {
   let roll_angle = rand01(&rng);
   let roll_toxin = rand01(&rng);
   let angle = select(st.z, TAU * roll_angle, roll_tumble < p_tumble);
-  let pos = vec2f(wrapf(st.x + speed * cos(angle), s), wrapf(st.y + speed * sin(angle), s));
+  let pushed = st.xy + push[i]; // poussée de la répulsion, calculée avant cette passe
+  let pos = vec2f(wrapf(pushed.x + speed * cos(angle), s), wrapf(pushed.y + speed * sin(angle), s));
   let eaten = efficiency * r; // r : excédent de nutriment (canal R), lui seul nourrit
   let energy = st.w + eaten - world.bact_move_cost * speed;
   atomicAdd(&consumed[c.y * size + c.x], u32(eaten * CONSUME_SCALE + 0.5));
@@ -156,9 +162,15 @@ fn birth(@builtin(global_invocation_id) gid: vec3u) {
     let energy = ps.w * 0.5;
     var rng = pg.z;
     let child = mutate(pg.x, world.bact_mutation, &rng);
-    state[parent].w = energy;
+    // = division_offset : chaque fille naît sur une moitié du bâtonnet (forme du parent avant division).
+    let division = 0.6 + 1.2 * unit(pg.x, 3u);
+    let progress = clamp(ps.w / max(division, 1e-6), 0.0, 1.0);
+    let growth = clamp((progress - GROWTH_START) / (1.0 - GROWTH_START), 0.0, 1.0);
+    let o = 0.5 * (HALF_LEN_MIN + HALF_LEN_GROWTH * growth + RADIUS);
+    let d = vec2f(cos(ps.z), sin(ps.z)) * o;
+    state[parent] = vec4f(wrapf(ps.x + d.x, s), wrapf(ps.y + d.y, s), ps.z, energy);
     genes[parent].z = rng;
-    state[slot] = vec4f(ps.xy, wrapf(ps.z + PI, TAU), energy);
+    state[slot] = vec4f(wrapf(ps.x - d.x, s), wrapf(ps.y - d.y, s), wrapf(ps.z + PI, TAU), energy);
     genes[slot] = vec4u(child, pg.y, rng ^ 0x9E3779B9u, 1u); // = CHILD_RNG_MIX
     atomicAdd(&counters.alive, 1u);
     atomicMax(&counters.high_water, slot + 1u);

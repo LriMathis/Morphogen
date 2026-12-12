@@ -83,6 +83,24 @@ pub struct WorldParams {
     pub view_zoom: f32,
     /// Zoom à partir duquel les bactéries sont entièrement dessinées en bâtonnets (fondu depuis la moitié).
     pub bacilli_zoom: f32,
+    // répulsion des bactéries et tissus (étape 6)
+    /// Raideur de la répulsion entre bactéries (0 : coupée).
+    pub bact_stiffness: f32,
+    /// Cellules souches posées à ce tick (0 ou 1, au pinceau).
+    pub tissue_seed: u32,
+    /// Numéro d'organisme de la prochaine cellule souche.
+    pub tissue_organism: u32,
+    pub tissue_stiffness: f32,
+    pub tissue_adhesion: f32,
+    pub tissue_growth: f32,
+    pub tissue_secretion: f32,
+    /// Seuils du drapeau français sur B.
+    pub tissue_low: f32,
+    pub tissue_high: f32,
+    pub tissue_upkeep: f32,
+    /// Remplissage : la taille reste un multiple de 16 octets.
+    pub pad0: u32,
+    pub pad1: u32,
 }
 
 impl WorldParams {

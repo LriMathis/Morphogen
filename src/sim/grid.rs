@@ -2,6 +2,8 @@
 //! même tri par comptage (compteurs, préfixe exclusif par blocs de 256, dispersion) et même clé de case.
 //! Chaque famille écrit d'abord la case de chacun de ses emplacements (`INVALID` pour une place libre).
 
+use crate::sim::microbes::physarum::wrap;
+
 /// Clé d'un emplacement libre : ignoré par le comptage et la dispersion.
 pub const INVALID: u32 = u32::MAX;
 /// Taille d'un bloc du préfixe parallèle (un workgroup).
@@ -20,41 +22,73 @@ impl Spec {
     /// Cases d'au moins `case` cellules : `side` = `size` / `case` (au moins 3, pour que le voisinage 3x3
     /// ne compte jamais deux fois la même case).
     pub fn new(size: u32, case: u32) -> Self {
-        let _ = (size, case);
-        Self { side: 3, size: 0.0 }
+        let side = (size / case.max(1)).max(3);
+        assert!(
+            (side * side) as usize <= MAX_CASES,
+            "grille trop fine : {side}²"
+        );
+        Self {
+            side,
+            size: size as f32,
+        }
     }
 
     pub fn cases(&self) -> usize {
-        0
+        (self.side * self.side) as usize
     }
 
     /// Côté d'une case en cellules.
     pub fn case_len(&self) -> f32 {
-        0.0
+        self.size / self.side as f32
     }
 
-    /// Case d'une position (repliée sur la boîte).
+    /// Case d'une position (repliée sur la boîte), comme `case_of` des shaders.
     pub fn key(&self, p: [f32; 2]) -> u32 {
-        let _ = p;
-        0
+        let c = |v: f32| ((wrap(v, self.size) / self.case_len()) as u32).min(self.side - 1);
+        c(p[1]) * self.side + c(p[0])
     }
 
     /// Les 9 cases du voisinage 3x3 de la case `key`, repliées sur le tore.
     pub fn neighborhood(&self, key: u32) -> [u32; 9] {
-        [key; 9]
+        let (x, y) = (key % self.side, key / self.side);
+        let mut out = [0; 9];
+        for (k, o) in out.iter_mut().enumerate() {
+            let nx = (x + self.side + k as u32 % 3 - 1) % self.side;
+            let ny = (y + self.side + k as u32 / 3 - 1) % self.side;
+            *o = ny * self.side + nx;
+        }
+        out
     }
 }
 
 /// Écart `d` ramené à l'image la plus proche sur un tore de période `size`.
 pub fn min_image(d: f32, size: f32) -> f32 {
-    let _ = size;
-    d
+    d - size * (d / size).round()
 }
 
 /// Préfixe exclusif par blocs, comme le GPU : préfixe dans chaque bloc de SCAN_BLOCK, préfixe des sommes de
 /// blocs, puis ajout. Renvoie `counts.len() + 1` valeurs : la dernière est le total.
 pub fn exclusive_scan_blocked(counts: &[u32]) -> Vec<u32> {
-    vec![0; counts.len() + 1]
+    let mut out = vec![0; counts.len() + 1];
+    let mut block_sums = Vec::new();
+    for (b, block) in counts.chunks(SCAN_BLOCK).enumerate() {
+        let mut sum = 0;
+        for (k, &c) in block.iter().enumerate() {
+            out[b * SCAN_BLOCK + k] = sum;
+            sum += c;
+        }
+        block_sums.push(sum);
+    }
+    let mut offset = 0;
+    for (b, sum) in block_sums.iter().enumerate() {
+        let end = ((b + 1) * SCAN_BLOCK).min(counts.len());
+        for v in &mut out[b * SCAN_BLOCK..end] {
+            *v += offset;
+        }
+        offset += sum;
+    }
+    out[counts.len()] = offset;
+    out
 }
 
 /// Grille construite : la case `c` contient `sorted[start[c]..start[c + 1]]`.
@@ -73,11 +107,22 @@ impl Grid {
 /// Tri par comptage des emplacements selon leur clé (`INVALID` ignoré). Dans une case, le CPU range par
 /// emplacement croissant ; le GPU, dans l'ordre de ses atomiques.
 pub fn build(keys: &[u32], cases: usize) -> Grid {
-    let _ = keys;
-    Grid {
-        start: vec![0; cases + 1],
-        sorted: Vec::new(),
+    let mut counts = vec![0u32; cases];
+    let mut rank = vec![0u32; keys.len()];
+    for (i, &k) in keys.iter().enumerate() {
+        if k != INVALID {
+            rank[i] = counts[k as usize];
+            counts[k as usize] += 1;
+        }
     }
+    let start = exclusive_scan_blocked(&counts);
+    let mut sorted = vec![0; start[cases] as usize];
+    for (i, &k) in keys.iter().enumerate() {
+        if k != INVALID {
+            sorted[(start[k as usize] + rank[i]) as usize] = i as u32;
+        }
+    }
+    Grid { start, sorted }
 }
 
 #[cfg(test)]

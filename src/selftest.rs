@@ -22,6 +22,7 @@ use crate::gpu::context::{Gpu, create_instance};
 use crate::gpu::profiler::Profiler;
 use crate::render::bacillus;
 use crate::render::post::{Bacilli, Microscope, Sources, optics};
+use crate::selftest_tissue::{MIN_PUSHED, REPULSION_COUNT, TOLERANCE_PUSH, compare_repulsion};
 use crate::sim::medium::gpu::{InitMode, Medium};
 use crate::sim::medium::gray_scott::{
     Fields, FieldsMut, apply_brush, feed_trail, nutrient_tick, step_full,
@@ -404,7 +405,27 @@ fn run_inner() -> Result<bool, String> {
         bacilli.expected,
     );
 
+    let repulsion = compare_repulsion(&gpu)?;
+    let repulsion_ok = repulsion.key_mismatches == 0
+        && repulsion.start_mismatches == 0
+        && repulsion.case_mismatches == 0
+        && repulsion.push_error < TOLERANCE_PUSH
+        && repulsion.pushed > MIN_PUSHED;
+    println!(
+        "[{}] grille et répulsion des bactéries ({REPULSION_COUNT}, dont {} mortes, bords du tore) : clés, \
+         débuts et contenus de cases différents {} / {} / {}, écart max de la poussée {:.2e} (tolérance \
+         {TOLERANCE_PUSH:.0e}), {} bactéries poussées (attendu plus de {MIN_PUSHED})",
+        verdict(repulsion_ok),
+        repulsion.dead,
+        repulsion.key_mismatches,
+        repulsion.start_mismatches,
+        repulsion.case_mismatches,
+        repulsion.push_error,
+        repulsion.pushed,
+    );
+
     let passed = bacilli_ok
+        && repulsion_ok
         && tick_ok
         && birth_ok
         && nutrient_ok
@@ -543,7 +564,7 @@ fn compare_bacilli(gpu: &Gpu) -> Result<BacilliOutcome, String> {
     })
 }
 
-fn verdict(ok: bool) -> &'static str {
+pub(crate) fn verdict(ok: bool) -> &'static str {
     if ok { "OK" } else { "ÉCHEC" }
 }
 
@@ -717,7 +738,7 @@ fn compare(
 }
 
 /// Copie un tampon GPU vers le CPU et attend (self-test seulement, jamais dans la boucle de frame).
-fn read_buffer(gpu: &Gpu, source: &wgpu::Buffer) -> Result<Vec<u8>, String> {
+pub(crate) fn read_buffer(gpu: &Gpu, source: &wgpu::Buffer) -> Result<Vec<u8>, String> {
     let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("selftest-read"),
         size: source.size(),
@@ -776,7 +797,7 @@ fn physarum_rig(gpu: &Gpu) -> PhysarumRig {
 }
 
 /// Valeurs pseudo-aléatoires reproductibles dans [0, scale).
-fn noise(count: usize, seed: u32, scale: f32) -> Vec<f32> {
+pub(crate) fn noise(count: usize, seed: u32, scale: f32) -> Vec<f32> {
     let mut state = seed;
     (0..count).map(|_| rand01(&mut state) * scale).collect()
 }
@@ -957,7 +978,11 @@ fn compare_agents(gpu: &Gpu) -> Result<AgentsOutcome, String> {
 }
 
 /// Copie une texture 2D vers le CPU (lignes alignées sur 256 octets par construction) et attend.
-fn read_texture(gpu: &Gpu, texture: &wgpu::Texture, texel_bytes: u32) -> Result<Vec<u8>, String> {
+pub(crate) fn read_texture(
+    gpu: &Gpu,
+    texture: &wgpu::Texture,
+    texel_bytes: u32,
+) -> Result<Vec<u8>, String> {
     let size = texture.size();
     let bytes_per_row = size.width * texel_bytes;
     assert_eq!(bytes_per_row % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
@@ -1585,7 +1610,7 @@ fn compare_bacteria_pool(gpu: &Gpu) -> Result<PoolOutcome, String> {
         world.upload(&gpu.queue);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         trail.clear_bacteria(&mut encoder);
-        bacteria.encode(&mut encoder, medium.current, None);
+        bacteria.encode(&mut encoder, medium.current, true, None);
         medium.encode(&mut encoder, 4, None);
         gpu.queue.submit([encoder.finish()]);
     }
@@ -1703,7 +1728,7 @@ fn compare_bacteria_birth(gpu: &Gpu) -> Result<BirthOutcome, String> {
         }
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         medium.encode(&mut encoder, 0, None);
-        bacteria.encode(&mut encoder, medium.current, None);
+        bacteria.encode(&mut encoder, medium.current, true, None);
         gpu.queue.submit([encoder.finish()]);
         let state = read_buffer(gpu, &bacteria.state)?;
         let state: &[[f32; 4]] = bytemuck::cast_slice(&state);
@@ -1719,7 +1744,7 @@ fn compare_bacteria_birth(gpu: &Gpu) -> Result<BirthOutcome, String> {
             if fate != Fate::Divide {
                 return Err(format!("cas de division mal construit : issue {fate:?}"));
             }
-            let (p, child, child_rng, p_rng) = divide(&next, mutation, rng);
+            let (p, child, child_rng, p_rng) = divide(&next, mutation, rng, size);
             check("parent", state[0], genes[0], &p, p_rng);
             check("enfant", state[1], genes[1], &child, child_rng);
         } else {

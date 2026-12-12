@@ -666,8 +666,13 @@ impl State {
                 self.trail.clear_bacteria(&mut encoder);
             }
             if bacteria_on {
-                self.bacteria
-                    .encode(&mut encoder, self.medium.current, ts(Pass::Bacteria));
+                let repulsion = self.world.params().bact_stiffness > 0.0;
+                self.bacteria.encode(
+                    &mut encoder,
+                    self.medium.current,
+                    repulsion,
+                    ts(Pass::Bacteria),
+                );
             }
             self.medium.encode(&mut encoder, substeps, ts(Pass::Medium));
         }
