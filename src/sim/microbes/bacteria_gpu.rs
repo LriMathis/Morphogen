@@ -225,8 +225,16 @@ impl Bacteria {
                 binding::storage(5, c, true),
                 binding::storage(6, c, true),
                 binding::storage(7, c, false),
+                binding::storage(8, c, false),
             ],
         });
+        // Capsule de chaque emplacement (centre, demi-axe), écrite par la passe des clés.
+        let capsules = binding::buffer(
+            device,
+            "bacteria-capsules",
+            u64::from(CAPACITY) * 16,
+            wgpu::BufferUsages::empty(),
+        );
         let push_group = binding::group(
             device,
             "bacteria-push",
@@ -240,6 +248,7 @@ impl Bacteria {
                 (5, Res::Buffer(&grid.start)),
                 (6, Res::Buffer(&grid.sorted)),
                 (7, Res::Buffer(&push)),
+                (8, Res::Buffer(&capsules)),
             ],
         );
         let push_module =

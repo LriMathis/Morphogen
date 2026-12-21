@@ -1,7 +1,9 @@
 // Répulsion des bactéries : reproduit `capsule`, `closest_points`, `pair_push` et `total_push` de
 // src/sim/microbes/bacteria.rs. Deux passes avant la mise à jour : `bact_keys` écrit la case de chaque
-// emplacement (grid.wgsl reconstruit ensuite la grille), `bact_push` somme les poussées des voisins dans un
-// tampon à part, que la mise à jour applique : aucune bactérie n'écrit une position qu'une voisine lit.
+// emplacement et sa capsule (grid.wgsl reconstruit ensuite la grille), `bact_push` somme les poussées des
+// voisins dans un tampon à part, que la mise à jour applique : aucune bactérie n'écrit une position qu'une
+// voisine lit. `bact_push` parcourt les bactéries dans l'ordre de la grille (`sorted`) : les threads d'un
+// même groupe lisent les mêmes cases voisines, et leurs lectures se regroupent.
 // `world` (binding 0) vient de world.wgsl.
 
 struct Counters {
@@ -18,6 +20,7 @@ struct Counters {
 @group(0) @binding(5) var<storage, read> start: array<u32>;
 @group(0) @binding(6) var<storage, read> sorted: array<u32>;
 @group(0) @binding(7) var<storage, read_write> push: array<vec2f>;
+@group(0) @binding(8) var<storage, read_write> capsules: array<vec4f>; // centre, demi-axe (dir x demi-longueur)
 
 // Côté de la boîte en cellules et cases par côté, fixés à la création du pipeline.
 override SIM_SIZE: f32 = 1024.0;
@@ -63,7 +66,9 @@ fn bact_keys(@builtin(global_invocation_id) gid: vec3u) {
   if (i >= arrayLength(&keys)) { return; }
   var k = INVALID;
   if (i < atomicLoad(&counters.high_water) && genes[i].w != 0u) {
-    k = case_of(state[i].xy);
+    let st = state[i];
+    k = case_of(st.xy);
+    capsules[i] = vec4f(st.xy, vec2f(cos(st.z), sin(st.z)) * half_len(st, genes[i]));
   }
   keys[i] = k;
 }
@@ -109,19 +114,26 @@ fn closest_delta(a0: vec2f, a1: vec2f, b0: vec2f, b1: vec2f) -> vec2f {
 
 @compute @workgroup_size(256)
 fn bact_push(@builtin(global_invocation_id) gid: vec3u) {
-  let i = gid.x;
-  if (i >= atomicLoad(&counters.high_water)) { return; }
-  let k = keys[i];
   let stiffness = world.bact_stiffness;
-  if (k == INVALID || stiffness <= 0.0) {
-    push[i] = vec2f(0.0);
+  if (stiffness <= 0.0) {
+    // Répulsion coupée : grille non reconstruite, poussées nulles par emplacement.
+    if (gid.x < atomicLoad(&counters.high_water)) {
+      push[gid.x] = vec2f(0.0);
+    }
     return;
   }
-  let st = state[i];
-  let dir = vec2f(cos(st.z), sin(st.z));
-  let h = half_len(st, genes[i]);
-  let a0 = st.xy - dir * h;
-  let a1 = st.xy + dir * h;
+  // Une bactérie vivante par thread, dans l'ordre de la grille ; les places libres ne sont pas lues.
+  if (gid.x >= start[GRID_SIDE * GRID_SIDE]) { return; }
+  let i = sorted[gid.x];
+  let k = keys[i];
+  let ci = capsules[i];
+  let center = ci.xy;
+  let axis = ci.zw;
+  let h = length(axis);
+  let dir = select(vec2f(1.0, 0.0), axis / h, h > 0.0);
+  let a0 = center - axis;
+  let a1 = center + axis;
+  let rest = 2.0 * RADIUS;
   let kx = k % GRID_SIDE;
   let ky = k / GRID_SIDE;
   var sum = vec2f(0.0);
@@ -132,17 +144,17 @@ fn bact_push(@builtin(global_invocation_id) gid: vec3u) {
     for (var s = start[c]; s < start[c + 1u]; s++) {
       let j = sorted[s];
       if (j == i) { continue; }
-      let sj = state[j];
-      let dj = vec2f(cos(sj.z), sin(sj.z));
-      let hj = half_len(sj, genes[j]);
-      let bc = st.xy + min_image(sj.xy - st.xy);
-      let d = closest_delta(a0, a1, bc - dj * hj, bc + dj * hj);
+      let cj = capsules[j];
+      let bc = center + min_image(cj.xy - center);
+      let centers = center - bc;
+      let center_dist = length(centers);
+      let hj = length(cj.zw);
+      // Cercles englobants disjoints : aucun contact possible (rejet exact, sans calcul segment-segment).
+      if (center_dist >= h + hj + rest) { continue; }
+      let d = closest_delta(a0, a1, bc - cj.zw, bc + cj.zw);
       let dist = length(d);
-      let rest = 2.0 * RADIUS;
       if (dist >= rest) { continue; }
       // = pair_push : segments qui se croisent, droite des centres ; centres confondus, normale.
-      let centers = st.xy - bc;
-      let center_dist = length(centers);
       var nrm: vec2f;
       if (dist > CROSSING) {
         nrm = d / dist;
@@ -151,6 +163,7 @@ fn bact_push(@builtin(global_invocation_id) gid: vec3u) {
       } else if (i < j) {
         nrm = vec2f(-dir.y, dir.x);
       } else {
+        let dj = select(vec2f(1.0, 0.0), cj.zw / hj, hj > 0.0);
         nrm = vec2f(dj.y, -dj.x);
       }
       sum += nrm * (stiffness * (rest - dist) * 0.5);
