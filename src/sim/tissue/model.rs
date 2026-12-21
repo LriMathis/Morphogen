@@ -93,17 +93,23 @@ pub struct TissueParams {
     pub upkeep: f32,
 }
 
+/// Réglages par défaut : trois types de 800 à 1300 ticks depuis une souche dans un milieu sans motif, à 16
+/// sous-pas comme l'application (test du « fait quand »). La sécrétion reste sous l'amorçage de Gray-Scott :
+/// au-delà d'environ 0,02 par sous-pas, B est autocatalytique (A B²), l'organisme qui grandit allume une tache
+/// (B vers 0,35) et toutes ses cellules deviennent du cœur.
+pub const DEFAULT_PARAMS: TissueParams = TissueParams {
+    stiffness: 0.3,
+    adhesion: 0.15,
+    growth: 0.01,
+    secretion: 0.016,
+    low: 0.005,
+    high: 0.007,
+    upkeep: 0.003,
+};
+
 impl Default for TissueParams {
     fn default() -> Self {
-        Self {
-            stiffness: 0.3,
-            adhesion: 0.15,
-            growth: 0.01,
-            secretion: 0.03,
-            low: 0.015,
-            high: 0.022,
-            upkeep: 0.003,
-        }
+        DEFAULT_PARAMS
     }
 }
 
@@ -118,6 +124,8 @@ pub fn kind_for(b: f32, low: f32, high: f32) -> u32 {
     }
 }
 
+// Le GPU (`tissue_motion`) et `motion` utilisent `pair_force_and_push` ; vérifiée par `cargo test` seulement.
+#[cfg_attr(not(test), allow(dead_code))]
 /// Force reçue par `a` de la part de `b` sur une boîte torique de côté `size`. `a_first` (l'emplacement de
 /// `a` est le plus petit) oriente la séparation de deux cellules confondues.
 pub fn pair_force(a: &Cell, b: &Cell, size: f32, p: &TissueParams, a_first: bool) -> [f32; 2] {
@@ -396,9 +404,9 @@ mod tests {
         stiffness: 0.3,
         adhesion: 0.15,
         growth: 0.01,
-        secretion: 0.03,
-        low: 0.015,
-        high: 0.022,
+        secretion: 0.016,
+        low: 0.005,
+        high: 0.007,
         upkeep: 0.003,
     };
 
@@ -797,7 +805,7 @@ mod tests {
 
     #[test]
     fn une_souche_donne_un_organisme_a_trois_types() {
-        let cells = grow_organism(64, 800, 2);
+        let cells = grow_organism(64, 1000, 16);
         let mut kinds = [0usize; KINDS];
         for c in &cells {
             kinds[c.kind as usize] += 1;

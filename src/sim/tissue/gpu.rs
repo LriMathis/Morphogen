@@ -14,8 +14,8 @@ use crate::sim::microbes::agents::Trail;
 use crate::sim::world::{World, shader_module, world_layout_entry};
 
 const UPDATE_WORKGROUP: u32 = 256;
-/// Octets du tampon de compteurs : alive, free_top, divide, high_water.
-const COUNTERS_BYTES: u64 = 16;
+/// Octets du tampon de compteurs : alive, free_top, divide, high_water, seed_now, last_organism.
+const COUNTERS_BYTES: u64 = 24;
 /// Arguments indirects : mise à jour (3 u32) puis naissances (3 u32).
 const ARGS_BYTES: u64 = 24;
 const BIRTH_ARGS_OFFSET: u64 = 12;
@@ -33,7 +33,8 @@ pub struct Tissue {
     pub free_list: wgpu::Buffer,
     pub divide_list: wgpu::Buffer,
     pub counters: wgpu::Buffer,
-    pub motion: wgpu::Buffer,
+    /// Gardé pour la durée de vie du tampon (lié aux bind groups).
+    _motion: wgpu::Buffer,
     /// Arguments du dessin indirect des disques (4 sommets, une instance par emplacement).
     pub draw_args: wgpu::Buffer,
     pub grid: GridGpu,
@@ -194,7 +195,7 @@ impl Tissue {
             free_list,
             divide_list,
             counters,
-            motion,
+            _motion: motion,
             draw_args,
             grid,
             args,
@@ -237,7 +238,7 @@ impl Tissue {
         queue.write_buffer(
             &self.counters,
             0,
-            bytemuck::cast_slice(&[n, CAPACITY - n, 0, n]),
+            bytemuck::cast_slice(&[n, CAPACITY - n, 0, n, 0, 0]),
         );
         let args = [n.div_ceil(UPDATE_WORKGROUP), 1, 1, 0, 1, 1];
         queue.write_buffer(&self.args, 0, bytemuck::cast_slice(&args));

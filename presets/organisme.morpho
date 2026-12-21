@@ -1,0 +1,39 @@
+# Preset Morphogen
+# Organisme : milieu calme (les graines de B s'éteignent), Physarum et bactéries arrêtés.
+# Poser des cellules souches avec le pinceau « cellule souche » : en 1000 à 1500 ticks, chacune donne
+# un organisme à trois types (bord vert, tige jaune, cœur magenta en fluorescence).
+format = morphogen-1
+seed = 1
+preset = 2
+f = 0.03
+k = 0.064
+substeps = 16
+agents_on = false
+sensor_angle_deg = 22.5
+turn_angle_deg = 45
+sensor_dist = 9
+step = 1
+deposit = 5
+decay = 0.1
+coupling = 20
+trail_feed = 0
+mode = 3
+dapi = true
+gfp = true
+rfp = false
+exposure = 1
+bloom_threshold = 1
+bloom_knee = 0.5
+bloom_intensity = 0.12
+vignette = 0.25
+trail_weight = 0.005
+bacteria_on = false
+tissue_on = true
+tissue_fluo = true
+tissue_stiffness = 0.3
+tissue_adhesion = 0.15
+tissue_growth = 0.01
+tissue_secretion = 0.016
+tissue_low = 0.005
+tissue_high = 0.007
+tissue_upkeep = 0.003

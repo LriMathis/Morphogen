@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Début et fin de chaque passe mesurée, dans l'ordre de `Pass`.
-const QUERY_COUNT: u32 = 16;
+const QUERY_COUNT: u32 = 20;
 
 /// Passes mesurées. Seul le premier tick de la frame est horodaté : les temps sont par tick.
 #[derive(Clone, Copy)]
@@ -20,6 +20,10 @@ pub enum Pass {
     Bacteria = 6,
     /// Bâtonnets (bactéries dessinées au fort zoom).
     Bacilli = 7,
+    /// Simulation des tissus (grille comprise).
+    Tissue = 8,
+    /// Dessin des cellules de tissu.
+    TissueDraw = 9,
 }
 const READ_EVERY: u32 = 15;
 const IDLE: u8 = 0;
@@ -42,6 +46,7 @@ pub struct Profiler {
     pending_agents: bool,
     pending_bacteria: bool,
     pending_bacilli: bool,
+    pending_tissue: bool,
     /// Milieu, pour `compute_steps` sous-pas (un tick).
     pub compute_ms: f32,
     pub compute_steps: u32,
@@ -53,6 +58,9 @@ pub struct Profiler {
     pub finish_ms: f32,
     /// NaN quand la passe est sautée (vue sous le seuil des bâtonnets).
     pub bacilli_ms: f32,
+    /// NaN quand les tissus sont arrêtés.
+    pub tissue_ms: f32,
+    pub tissue_draw_ms: f32,
 }
 
 impl Profiler {
@@ -87,6 +95,7 @@ impl Profiler {
             pending_agents: false,
             pending_bacteria: false,
             pending_bacilli: false,
+            pending_tissue: false,
             compute_ms: f32::NAN,
             compute_steps: 0,
             agents_ms: f32::NAN,
@@ -96,6 +105,8 @@ impl Profiler {
             bloom_ms: f32::NAN,
             finish_ms: f32::NAN,
             bacilli_ms: f32::NAN,
+            tissue_ms: f32::NAN,
+            tissue_draw_ms: f32::NAN,
         }
     }
 
@@ -143,7 +154,8 @@ impl Profiler {
     /// Seules les frames qui calculent (`steps` : sous-pas du tick mesuré, > 0) sont échantillonnées.
     /// `agents` : vrai si les passes agents et traces ont été horodatées ; sinon leurs temps valent NaN
     /// (une requête non écrite dans la frame ne contient rien de fiable).
-    /// `bacteria` : idem pour la passe des bactéries, `bacilli` pour celle des bâtonnets.
+    /// `bacteria` : idem pour la passe des bactéries, `bacilli` pour celle des bâtonnets, `tissue` pour la
+    /// simulation des tissus (leur dessin est horodaté à chaque frame).
     pub fn resolve(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -151,6 +163,7 @@ impl Profiler {
         agents: bool,
         bacteria: bool,
         bacilli: bool,
+        tissue: bool,
     ) {
         self.frame = self.frame.wrapping_add(1);
         let Some(q) = &self.queries else { return };
@@ -163,6 +176,7 @@ impl Profiler {
         self.pending_agents = agents;
         self.pending_bacteria = bacteria;
         self.pending_bacilli = bacilli;
+        self.pending_tissue = tissue;
         encoder.resolve_query_set(&q.set, 0..QUERY_COUNT, &q.resolve, 0);
         encoder.copy_buffer_to_buffer(&q.resolve, 0, &q.read, 0, u64::from(QUERY_COUNT) * 8);
         self.copied = true;
@@ -217,6 +231,12 @@ impl Profiler {
                 } else {
                     f32::NAN
                 };
+                self.tissue_ms = if self.pending_tissue {
+                    ms(t[16], t[17])
+                } else {
+                    f32::NAN
+                };
+                self.tissue_draw_ms = ms(t[18], t[19]);
             }
             q.read.unmap();
             self.state.store(IDLE, Ordering::Release);

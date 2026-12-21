@@ -15,7 +15,7 @@ pub const EXTENSION: &str = "morpho";
 /// Écrit les réglages de l'expérience. L'état de l'interface (pause, aide, texture brute, pinceau) n'en
 /// fait pas partie. Les flottants sont écrits au plus court sans perte : la relecture est exacte.
 pub fn to_text(s: &Settings) -> String {
-    let lines: [(&str, String); 28] = [
+    let lines: [(&str, String); 38] = [
         ("seed", s.seed.to_string()),
         ("preset", s.preset.to_string()),
         ("f", s.f.to_string()),
@@ -44,6 +44,16 @@ pub fn to_text(s: &Settings) -> String {
         ("mutation", s.mutation.to_string()),
         ("move_cost", s.move_cost.to_string()),
         ("bacteria_fluo", s.bact_fluo.to_string()),
+        ("bacteria_stiffness", s.bact_stiffness.to_string()),
+        ("tissue_on", s.tissue_on.to_string()),
+        ("tissue_fluo", s.tissue_fluo.to_string()),
+        ("tissue_stiffness", s.tissue_stiffness.to_string()),
+        ("tissue_adhesion", s.tissue_adhesion.to_string()),
+        ("tissue_growth", s.tissue_growth.to_string()),
+        ("tissue_secretion", s.tissue_secretion.to_string()),
+        ("tissue_low", s.tissue_low.to_string()),
+        ("tissue_high", s.tissue_high.to_string()),
+        ("tissue_upkeep", s.tissue_upkeep.to_string()),
     ];
     let mut text = format!("# Preset Morphogen\nformat = {FORMAT}\n");
     for (key, value) in lines {
@@ -142,6 +152,24 @@ pub fn from_text(text: &str) -> Result<(Settings, Vec<String>), String> {
             "mutation" => s.mutation = parse_in(value, n, key, limits::MUTATION)?,
             "move_cost" => s.move_cost = parse_in(value, n, key, limits::MOVE_COST)?,
             "bacteria_fluo" => s.bact_fluo = parse(value, n, key)?,
+            "bacteria_stiffness" => {
+                s.bact_stiffness = parse_in(value, n, key, limits::BACT_STIFFNESS)?
+            }
+            "tissue_on" => s.tissue_on = parse(value, n, key)?,
+            "tissue_fluo" => s.tissue_fluo = parse(value, n, key)?,
+            "tissue_stiffness" => {
+                s.tissue_stiffness = parse_in(value, n, key, limits::TISSUE_STIFFNESS)?
+            }
+            "tissue_adhesion" => {
+                s.tissue_adhesion = parse_in(value, n, key, limits::TISSUE_ADHESION)?
+            }
+            "tissue_growth" => s.tissue_growth = parse_in(value, n, key, limits::TISSUE_GROWTH)?,
+            "tissue_secretion" => {
+                s.tissue_secretion = parse_in(value, n, key, limits::TISSUE_SECRETION)?
+            }
+            "tissue_low" => s.tissue_low = parse_in(value, n, key, limits::TISSUE_LOW)?,
+            "tissue_high" => s.tissue_high = parse_in(value, n, key, limits::TISSUE_HIGH)?,
+            "tissue_upkeep" => s.tissue_upkeep = parse_in(value, n, key, limits::TISSUE_UPKEEP)?,
             "format" => return Err(format!("ligne {n} : « format » répété")),
             _ => warnings.push(format!("ligne {n} : clé inconnue ignorée : « {key} »")),
         }
@@ -250,6 +278,16 @@ mod tests {
             mutation: 0.07,
             move_cost: 0.02,
             bact_fluo: false,
+            bact_stiffness: 0.45,
+            tissue_on: false,
+            tissue_fluo: false,
+            tissue_stiffness: 0.6,
+            tissue_adhesion: 0.25,
+            tissue_growth: 0.02,
+            tissue_secretion: 0.04,
+            tissue_low: 0.012,
+            tissue_high: 0.03,
+            tissue_upkeep: 0.004,
             ..Settings::default()
         }
     }
@@ -297,7 +335,13 @@ mod tests {
     fn les_presets_de_reference_se_chargent() {
         // cargo test tourne à la racine du dépôt : presets/ y est lu tel qu'il est commité.
         let names = list();
-        for expected in ["corail", "mitose", "physarum-libre", "solitons"] {
+        for expected in [
+            "corail",
+            "mitose",
+            "organisme",
+            "physarum-libre",
+            "solitons",
+        ] {
             assert!(
                 names.iter().any(|n| n == expected),
                 "{expected} absent de {names:?}"
@@ -313,6 +357,13 @@ mod tests {
             );
         }
         assert_eq!(load("physarum-libre").unwrap().0.coupling, 0.0);
+        let (organism, warnings) = load("organisme").unwrap();
+        assert!(warnings.is_empty(), "organisme : {warnings:?}");
+        assert!(organism.tissue_on && !organism.bacteria_on && !organism.agents_on);
+        assert_eq!(
+            organism.tissue_params(),
+            Settings::default().tissue_params()
+        );
     }
 
     #[test]

@@ -287,6 +287,9 @@ pub fn closest_points(
 /// le long de la droite des points les plus proches (des centres si les segments se croisent). Deux centres
 /// confondus se séparent selon la normale de la capsule du plus petit emplacement (`a_first` : c'est `a`),
 /// dans les deux sens : la paire reste symétrique.
+/// Raideur par défaut de la répulsion : un recouvrement se résorbe en quelques ticks, sans à-coups.
+pub const STIFFNESS: f32 = 0.3;
+
 pub fn pair_push(a: &Capsule, b: &Capsule, size: f32, stiffness: f32, a_first: bool) -> [f32; 2] {
     if stiffness <= 0.0 {
         return [0.0; 2];

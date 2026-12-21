@@ -28,3 +28,11 @@ pub const MUTATION: RangeInclusive<f32> = 0.0..=0.2;
 /// Au moins 4 : le fondu commence à la moitié, et sous x2 presque toute la boîte serait dessinée en bâtonnets.
 pub const BACILLI_ZOOM: RangeInclusive<f32> = 4.0..=32.0;
 pub const MOVE_COST: RangeInclusive<f32> = 0.0..=0.05;
+pub const BACT_STIFFNESS: RangeInclusive<f32> = 0.0..=1.0;
+pub const TISSUE_STIFFNESS: RangeInclusive<f32> = 0.05..=1.0;
+pub const TISSUE_ADHESION: RangeInclusive<f32> = 0.0..=0.5;
+pub const TISSUE_GROWTH: RangeInclusive<f32> = 0.0..=0.05;
+pub const TISSUE_SECRETION: RangeInclusive<f32> = 0.0..=0.1;
+pub const TISSUE_LOW: RangeInclusive<f32> = 0.0..=0.1;
+pub const TISSUE_HIGH: RangeInclusive<f32> = 0.0..=0.2;
+pub const TISSUE_UPKEEP: RangeInclusive<f32> = 0.0..=0.02;

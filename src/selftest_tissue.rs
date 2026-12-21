@@ -2,7 +2,10 @@
 //! naissances des tissus, sécrétion de B, disques des cellules. Appelé par `selftest::run`.
 
 use crate::gpu::context::Gpu;
-use crate::selftest::{noise, read_buffer};
+use crate::gpu::profiler::Profiler;
+use crate::render::cell_disk;
+use crate::render::post::{Microscope, Sources};
+use crate::selftest::{noise, read_buffer, read_texture};
 use crate::sim::grid::{INVALID, Spec, build};
 use crate::sim::medium::gpu::Medium;
 use crate::sim::medium::patterns::{
@@ -19,6 +22,8 @@ use crate::sim::tissue::model::{
     stem_rng, step_cell,
 };
 use crate::sim::world::World;
+use crate::ui::brush::contain_aspect;
+use crate::ui::view::{View, screen_to_sim};
 
 /// Répulsion : écart toléré sur la poussée (au plus MAX_PUSH = 0.5). L'ordre de sommation des voisins dépend
 /// des atomiques, `cos` et `sin` diffèrent du CPU au dernier chiffre, et des segments presque parallèles
@@ -405,6 +410,114 @@ pub fn compare_tissue_birth(gpu: &Gpu) -> Result<TissueBirthOutcome, String> {
             check("fille", 1, &child, child_rng);
         } else {
             check("souche", 0, &stem(brush, organism), stem_rng(organism, 0));
+        }
+    }
+    Ok(outcome)
+}
+
+/// Disques : écart toléré par canal (arrondi f16 d'une intensité jusqu'à 1,15, sommes de disques voisins).
+pub const TOLERANCE_DISKS: f32 = 1e-2;
+pub const MIN_DISK_PIXELS: usize = 2000;
+const DISK_ZOOM: f32 = 8.0;
+/// Écran non carré (3:2) : vérifie le rapport d'aspect du dessin.
+const DISK_SCREEN: [u32; 2] = [192, 128];
+
+pub struct DiskOutcome {
+    pub max_error: f32,
+    pub covered: usize,
+}
+
+/// Cellules connues (4 types, rayons de 1,6 à 3, une place libre au milieu) dessinées par `tissue_draw.wgsl`
+/// sous une vue zoomée et décentrée, sur un écran 3:2, contre le raster CPU de `cell_disk::texel`.
+pub fn compare_tissue_disks(gpu: &Gpu) -> Result<DiskOutcome, String> {
+    let n = SELF_TEST_SIZE as u32;
+    let (sw, sh) = (DISK_SCREEN[0], DISK_SCREEN[1]);
+    let view = View {
+        center: [0.49, 0.5],
+        zoom: DISK_ZOOM,
+    };
+    let mut world = World::new(&gpu.device);
+    {
+        let w = world.edit();
+        [w.aspect_x, w.aspect_y] = contain_aspect(sw, sh);
+        [w.screen_w, w.screen_h] = [sw as f32, sh as f32];
+        [w.view_x, w.view_y] = view.center;
+        w.view_zoom = view.zoom;
+    }
+    world.upload(&gpu.queue);
+    let trail = Trail::new(&gpu.device, n);
+    let medium = Medium::new(&gpu.device, n, &world, &trail);
+    let mut tissue = Tissue::new(&gpu.device, &world, &medium, &trail);
+    let cell = |pos, radius, kind| Cell {
+        pos,
+        radius,
+        energy: 0.5,
+        kind,
+        organism: 1,
+        signal: 0.0,
+    };
+    let cells = [
+        cell([58.0, 62.0], 3.0, STEM),
+        cell([63.0, 63.5], 2.2, 1),
+        cell([67.0, 60.0], 1.6, 2),
+        // Recouvre la précédente : les intensités s'additionnent.
+        cell([66.0, 62.5], 2.5, 3),
+        cell([60.0, 66.5], 2.8, 3),
+        // Libre : rien ne doit être dessiné.
+        cell([62.0, 59.0], 2.5, 1),
+    ];
+    tissue.upload(&gpu.queue, &cells, &[0; 6]);
+    let free = cells.len() - 1;
+    let mut info = cells.map(|c| [c.kind, c.organism, 0, 0]);
+    info[free][0] = FREE;
+    gpu.queue
+        .write_buffer(&tissue.info, 0, bytemuck::cast_slice(&info));
+    let microscope = Microscope::new(
+        &gpu.device,
+        wgpu::TextureFormat::Rgba8Unorm,
+        Sources {
+            world: &world,
+            medium: &medium,
+            trail: &trail,
+            bacteria: &Bacteria::new(&gpu.device, &world, &medium, &trail),
+            tissue: &tissue,
+        },
+        sw,
+        sh,
+    );
+    let profiler = Profiler::new(&gpu.device, &gpu.queue, false);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    microscope.encode_tissue(&mut encoder, &profiler);
+    gpu.queue.submit([encoder.finish()]);
+    let texels = read_texture(gpu, microscope.tissue_texture(), 8)?;
+    let texels: &[u16] = bytemuck::cast_slice(&texels);
+
+    let pixel = n as f32 / (sw.min(sh) as f32 * view.zoom);
+    let mut outcome = DiskOutcome {
+        max_error: 0.0,
+        covered: 0,
+    };
+    for y in 0..sh {
+        for x in 0..sw {
+            let (sx, sy) = screen_to_sim(x as f32 + 0.5, y as f32 + 0.5, sw, sh, n, view);
+            let mut want = [0.0f32; 4];
+            for c in &cells[..free] {
+                let local = [sx - c.pos[0], sy - c.pos[1]];
+                let t = cell_disk::texel(local, c.radius, c.kind, pixel);
+                for k in 0..3 {
+                    want[k] += t[k];
+                }
+                want[3] += t[0];
+            }
+            let i = (y * sw + x) as usize * 4;
+            let got: [f32; 4] =
+                std::array::from_fn(|c| half::f16::from_bits(texels[i + c]).to_f32());
+            if got[0] > 0.0 {
+                outcome.covered += 1;
+            }
+            for c in 0..4 {
+                outcome.max_error = outcome.max_error.max((got[c] - want[c]).abs());
+            }
         }
     }
     Ok(outcome)

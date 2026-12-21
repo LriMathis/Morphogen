@@ -10,6 +10,10 @@ struct Counters {
   free_top: atomic<i32>,
   divide: atomic<u32>,
   high_water: atomic<u32>,
+  // Cellules souches à poser par les naissances de ce tick, et dernier organisme posé : la demande
+  // (`world.tissue_seed`) vaut pour toute la frame, mais une seule souche est posée par organisme.
+  seed_now: u32,
+  last_organism: u32,
 };
 
 @group(0) @binding(1) var<storage, read_write> body: array<vec4f>;   // position, rayon, énergie
@@ -240,7 +244,10 @@ fn tissue_update(@builtin(global_invocation_id) gid: vec3u) {
   }
   var rng = inf.z;
   let roll_toxin = rand01(&rng);
-  if (energy <= 0.0 || roll_toxin < s.toxin * TOXIN_KILL) {
+  // Gomme (scalpel) : découpe les cellules sous le pinceau (hors de la référence CPU, sans pinceau).
+  let cut = world.brush_active != 0u && world.brush_mode == 4u
+    && distance(me.xy, vec2f(world.brush_x, world.brush_y)) < world.brush_radius;
+  if (energy <= 0.0 || roll_toxin < s.toxin * TOXIN_KILL || cut) {
     info[i] = vec4u(FREE, inf.y, rng, bitcast<u32>(signal));
     atomicSub(&counters.alive, 1u);
     let t = atomicAdd(&counters.free_top, 1);
@@ -308,7 +315,7 @@ fn tissue_birth(@builtin(global_invocation_id) gid: vec3u) {
     atomicMax(&counters.high_water, slot + 1u);
     return;
   }
-  if (j - divisions >= world.tissue_seed) { return; }
+  if (j - divisions >= counters.seed_now) { return; }
   let slot = pop_free();
   if (slot == CAPACITY) { return; }
   // = stem : cellule souche sous le pinceau.
@@ -331,6 +338,8 @@ fn tissue_reset(@builtin(global_invocation_id) gid: vec3u) {
     atomicStore(&counters.free_top, i32(CAPACITY));
     atomicStore(&counters.divide, 0u);
     atomicStore(&counters.high_water, 0u);
+    counters.seed_now = 0u;
+    counters.last_organism = 0u;
   }
 }
 
@@ -338,7 +347,13 @@ fn tissue_reset(@builtin(global_invocation_id) gid: vec3u) {
 
 @compute @workgroup_size(1)
 fn tissue_args_birth() {
-  let n = atomicLoad(&counters.divide) + world.tissue_seed;
+  var seed = 0u;
+  if (world.tissue_seed != 0u && world.tissue_organism != counters.last_organism) {
+    seed = world.tissue_seed;
+    counters.last_organism = world.tissue_organism;
+  }
+  counters.seed_now = seed;
+  let n = atomicLoad(&counters.divide) + seed;
   args[3] = (n + 63u) / 64u;
   args[4] = 1u;
   args[5] = 1u;

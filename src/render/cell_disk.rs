@@ -10,36 +10,43 @@ pub const NUCLEUS: f32 = 0.4;
 
 /// Distance signée (négative dedans) au disque de rayon `radius`, `local` relatif au centre.
 pub fn sdf(local: [f32; 2], radius: f32) -> f32 {
-    let _ = (local, radius);
-    0.0
+    local[0].hypot(local[1]) - radius
 }
 
 /// Intensité du corps de la cellule à la distance `d` : couverture lissée sur un pixel, cytoplasme, membrane
 /// plus dense (comme `bacillus::intensity`, avec une membrane plus épaisse).
 pub fn intensity(d: f32, pixel: f32) -> f32 {
-    let _ = (d, pixel);
-    0.0
+    let coverage = (0.5 - d / pixel.max(1e-6)).clamp(0.0, 1.0);
+    if coverage <= 0.0 {
+        return 0.0;
+    }
+    let rim = 1.0 - smoothstep(0.0, MEMBRANE, -d);
+    coverage * (CYTOPLASM + RIM_GAIN * rim)
+}
+
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Couverture du noyau (0 à 1), lissée sur un pixel.
 pub fn nucleus(local: [f32; 2], radius: f32, pixel: f32) -> f32 {
-    let _ = (local, radius, pixel);
-    0.0
+    let d = sdf(local, NUCLEUS * radius);
+    (0.5 - d / pixel.max(1e-6)).clamp(0.0, 1.0)
 }
 
 // Reproduit dans `vs_tissue` ; ici, vérifié par `cargo test` seulement.
 #[cfg_attr(not(test), allow(dead_code))]
 /// Demi-côté du quad qui couvre la cellule avec une marge d'un pixel.
 pub fn extent(radius: f32, pixel: f32) -> f32 {
-    let _ = (radius, pixel);
-    0.0
+    radius + pixel
 }
 
 /// Texel écrit dans la texture des tissus (mélange additif) : r = intensité du corps, g = intensité x noyau,
 /// b = intensité x code du type (type / 3), que la composition redivise par r.
 pub fn texel(local: [f32; 2], radius: f32, kind: u32, pixel: f32) -> [f32; 3] {
-    let _ = (local, radius, kind, pixel);
-    [0.0; 3]
+    let k = intensity(sdf(local, radius), pixel);
+    [k, k * nucleus(local, radius, pixel), k * kind as f32 / 3.0]
 }
 
 #[cfg(test)]

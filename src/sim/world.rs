@@ -18,6 +18,8 @@ pub enum BrushMode {
     Toxin = 3,
     Eraser = 4,
     Bacteria = 5,
+    /// Une cellule souche de tissu par clic (nouvel organisme).
+    Stem = 6,
 }
 
 /// Miroir de `struct World` (world.wgsl).
