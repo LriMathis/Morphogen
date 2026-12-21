@@ -34,6 +34,8 @@ pub fn apply_settings(w: &mut WorldParams, s: &Settings) {
     w.substeps = s.substeps;
     w.bact_mutation = s.mutation;
     w.bact_move_cost = s.move_cost;
+    w.bact_stiffness = s.bact_stiffness;
+    w.set_tissue(&s.tissue_params());
     w.brush_mode = s.brush_mode as u32;
     w.brush_radius = s.brush_radius;
 }

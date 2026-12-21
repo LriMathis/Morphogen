@@ -3,6 +3,7 @@ mod experiment;
 mod gpu;
 mod render;
 mod selftest;
+mod selftest_tissue;
 mod sim;
 mod ui;
 

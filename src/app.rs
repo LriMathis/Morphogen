@@ -18,6 +18,7 @@ use crate::sim::clock::FixedClock;
 use crate::sim::medium::gpu::{InitMode, Medium};
 use crate::sim::microbes::agents::{Agents, Trail};
 use crate::sim::microbes::bacteria_gpu::Bacteria;
+use crate::sim::tissue::gpu::Tissue;
 use crate::sim::world::{BrushMode, World, WorldParams};
 use crate::ui::brush::{Brush, contain_aspect};
 use crate::ui::panel::{self, ExperimentUi, Settings, Stats};
@@ -86,6 +87,14 @@ struct State {
     bacteria: Bacteria,
     /// Change à chaque frame d'ensemencement : les bactéries semées ne se ressemblent pas.
     bacteria_salt: u32,
+    tissue: Tissue,
+    /// Point cliqué avec le pinceau « cellule souche », en attente d'un tick (une souche par clic, même en
+    /// pause). Ignoré si les tissus sont arrêtés au moment du clic.
+    pending_stem: Option<[f32; 2]>,
+    /// Numéro du dernier organisme fondé : l'adhésion ne joue qu'à l'intérieur d'un organisme.
+    organisms: u32,
+    /// Sécrétion des tissus à vider une fois (tissus arrêtés ou vidés).
+    clear_tissue_map: bool,
     microscope: Microscope,
     profiler: Profiler,
     egui_ctx: egui::Context,
@@ -182,6 +191,7 @@ impl State {
         let medium = Medium::new(&gpu.device, SIM_SIZE, &world, &trail);
         let agents = Agents::new(&gpu.device, &mut world, &medium, &trail, AGENT_COUNT);
         let bacteria = Bacteria::new(&gpu.device, &world, &medium, &trail);
+        let tissue = Tissue::new(&gpu.device, &world, &medium, &trail);
         let microscope = Microscope::new(
             &gpu.device,
             config.format,
@@ -190,6 +200,7 @@ impl State {
                 medium: &medium,
                 trail: &trail,
                 bacteria: &bacteria,
+                tissue: &tissue,
             },
             config.width,
             config.height,
@@ -221,6 +232,9 @@ impl State {
             gpu_bloom_ms: f32::NAN,
             gpu_finish_ms: f32::NAN,
             gpu_bacilli_ms: f32::NAN,
+            gpu_tissue_ms: f32::NAN,
+            gpu_tissue_draw_ms: f32::NAN,
+            tissue_alive: 0,
             zoom: 1.0,
         };
         println!("Morphogen : {}", stats.adapter);
@@ -238,6 +252,10 @@ impl State {
             agents,
             bacteria,
             bacteria_salt: 0,
+            tissue,
+            pending_stem: None,
+            organisms: 0,
+            clear_tissue_map: false,
             microscope,
             profiler,
             egui_ctx,
@@ -333,7 +351,10 @@ impl State {
                 ElementState::Pressed
                     if !response.consumed && !self.egui_ctx.egui_wants_pointer_input() =>
                 {
-                    self.brush.set_active(true)
+                    self.brush.set_active(true);
+                    if self.settings.brush_mode == BrushMode::Stem && self.settings.tissue_on {
+                        self.pending_stem = Some([self.brush.x, self.brush.y]);
+                    }
                 }
                 ElementState::Released => self.brush.set_active(false),
                 _ => {}
@@ -440,6 +461,7 @@ impl State {
             actions.reset = true;
             actions.agents_reset = true;
             actions.bacteria_reset = true;
+            actions.tissue_reset = true;
         }
         if actions.capture
             && let Some(message) = self.capture.request()
@@ -476,6 +498,7 @@ impl State {
                     actions.reset = true;
                     actions.agents_reset = true;
                     actions.bacteria_reset = true;
+                    actions.tissue_reset = true;
                     self.experiment.name = name.clone();
                     self.experiment.status = if warnings.is_empty() {
                         format!("preset « {name} » chargé (graine {})", self.settings.seed)
@@ -538,6 +561,13 @@ impl State {
         if actions.world_changed && !self.settings.bacteria_on {
             self.clear_bacteria_maps = true;
         }
+        if actions.tissue_reset {
+            self.tissue.reset();
+            self.clear_tissue_map = true;
+        }
+        if actions.world_changed && !self.settings.tissue_on {
+            self.clear_tissue_map = true;
+        }
         if actions.step {
             self.settings.paused = true;
             self.clock.request_step();
@@ -582,6 +612,26 @@ impl State {
             w.bact_seed_salt = self.bacteria_salt;
         } else if self.world.params().bact_seed_count != 0 {
             self.world.edit().bact_seed_count = 0;
+        }
+        // Cellule souche : une par clic, posée au premier tick qui suit ; le GPU n'en pose qu'une par
+        // numéro d'organisme, même si la frame compte plusieurs ticks.
+        if !self.settings.tissue_on {
+            self.pending_stem = None;
+        }
+        let in_box = |p: [f32; 2]| p.iter().all(|v| (0.0..SIM_SIZE as f32).contains(v));
+        let stem = if ticks > 0 {
+            self.pending_stem.take()
+        } else {
+            None
+        };
+        if let Some(at) = stem.filter(|p| in_box(*p)) {
+            self.organisms = self.organisms.wrapping_add(1).max(1);
+            let w = self.world.edit();
+            w.tissue_seed = 1;
+            w.tissue_organism = self.organisms;
+            [w.stem_x, w.stem_y] = at;
+        } else if self.world.params().tissue_seed != 0 {
+            self.world.edit().tissue_seed = 0;
         }
 
         // Textures d'egui appliquées avant l'image : si l'acquisition échoue, l'atlas de polices
@@ -637,7 +687,10 @@ impl State {
         let agents_on = ticks > 0 && self.settings.agents_on;
         let trail_on = ticks > 0;
         let bacteria_on = ticks > 0 && self.settings.bacteria_on;
+        let tissue_on = ticks > 0 && self.settings.tissue_on;
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        // Tissus vidés (bouton, preset, graine) : appliqué dès cette frame, même en pause ou arrêtés.
+        self.tissue.encode_pending_reset(&mut encoder);
         if std::mem::take(&mut self.clear_trail) {
             self.trail.clear(&mut encoder);
         }
@@ -666,8 +719,21 @@ impl State {
                 self.trail.clear_bacteria(&mut encoder);
             }
             if bacteria_on {
-                self.bacteria
-                    .encode(&mut encoder, self.medium.current, ts(Pass::Bacteria));
+                let repulsion = self.world.params().bact_stiffness > 0.0;
+                self.bacteria.encode(
+                    &mut encoder,
+                    self.medium.current,
+                    repulsion,
+                    ts(Pass::Bacteria),
+                );
+            }
+            // Tissus : la sécrétion ne vaut que pour ce tick (arrêtés, elle reste vide).
+            if tissue_on || (ticks > 0 && tick == 0 && std::mem::take(&mut self.clear_tissue_map)) {
+                self.trail.clear_tissue(&mut encoder);
+            }
+            if tissue_on {
+                self.tissue
+                    .encode(&mut encoder, self.medium.current, ts(Pass::Tissue));
             }
             self.medium.encode(&mut encoder, substeps, ts(Pass::Medium));
         }
@@ -720,8 +786,10 @@ impl State {
             agents_on,
             bacteria_on,
             bacilli != Bacilli::Skip,
+            tissue_on,
         );
         self.bacteria.resolve(&mut encoder);
+        self.tissue.resolve(&mut encoder);
         // Un seul submit par frame (les tampons d'egui passent dans le même appel).
         self.gpu.queue.submit(
             egui_commands
@@ -732,6 +800,7 @@ impl State {
         self.gpu.queue.present(frame);
         self.profiler.after_submit(&self.gpu.device);
         self.bacteria.after_submit(&self.gpu.device);
+        self.tissue.after_submit(&self.gpu.device);
         if let Some(message) = self.capture.after_submit(&self.gpu.device) {
             self.experiment.status = message;
         }
@@ -750,6 +819,9 @@ impl State {
             self.stats.gpu_bloom_ms = self.profiler.bloom_ms;
             self.stats.gpu_finish_ms = self.profiler.finish_ms;
             self.stats.gpu_bacilli_ms = self.profiler.bacilli_ms;
+            self.stats.gpu_tissue_ms = self.profiler.tissue_ms;
+            self.stats.gpu_tissue_draw_ms = self.profiler.tissue_draw_ms;
+            self.stats.tissue_alive = self.tissue.alive;
             self.frames = 0;
             self.frame_accum_ms = 0.0;
         }

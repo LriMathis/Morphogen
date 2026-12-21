@@ -2,6 +2,7 @@
 //! reproduit exactement ces calculs (même ordre des tirages aléatoires : culbute, angle, toxine).
 
 use super::physarum::{rand01, wrap};
+use crate::sim::grid::{Grid, INVALID, Spec, min_image};
 
 /// Capacité de la population (emplacements).
 pub const CAPACITY: u32 = 1 << 20;
@@ -128,10 +129,12 @@ pub struct BacteriaParams {
     pub move_cost: f32,
 }
 
-/// Un tick : culbute éventuelle, déplacement torique, nutrition, issue. `nutrient` et `toxin` sont lus
+/// Un tick : poussée de la répulsion (calculée avant, `total_push`), culbute éventuelle, déplacement torique,
+/// nutrition, issue. `nutrient` et `toxin` sont lus
 /// dans la cellule de départ ; la nourriture prise (renvoyée) y est consommée.
 pub fn step_bacterium(
     b: &Bacterium,
+    push: [f32; 2],
     nutrient: f32,
     toxin: f32,
     p: &BacteriaParams,
@@ -153,8 +156,8 @@ pub fn step_bacterium(
     };
     let s = size as f32;
     let pos = [
-        wrap(b.pos[0] + t.speed * angle.cos(), s),
-        wrap(b.pos[1] + t.speed * angle.sin(), s),
+        wrap(b.pos[0] + push[0] + t.speed * angle.cos(), s),
+        wrap(b.pos[1] + push[1] + t.speed * angle.sin(), s),
     ];
     let eaten = t.efficiency * r;
     let energy = b.energy + eaten - p.move_cost * t.speed;
@@ -175,27 +178,225 @@ pub fn step_bacterium(
     (next, fate, eaten)
 }
 
+// Forme et répulsion (étape 6) : chaque bactérie est une capsule, celle que dessine bacilli.wgsl.
+/// Rayon du bâtonnet.
+pub const RADIUS: f32 = 0.5;
+/// Demi-segment (hors calottes) d'une bactérie qui vient de naître, et son allongement maximal.
+pub const HALF_LEN_MIN: f32 = 0.5;
+pub const HALF_LEN_GROWTH: f32 = 1.0;
+/// Avancement vers la division (énergie / seuil) où l'allongement commence, et où l'étranglement commence.
+pub const GROWTH_START: f32 = 0.4;
+pub const PINCH_START: f32 = 0.8;
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shape {
+    /// Demi-longueur du segment central (la longueur totale vaut `2 x (half_len + radius)`).
+    pub half_len: f32,
+    pub radius: f32,
+    /// Étranglement de 0 (aucun) à 1 (au plus fort, juste avant la division).
+    pub pinch: f32,
+}
+
+/// Forme selon l'énergie et le seuil de division du génome.
+pub fn shape(energy: f32, division: f32) -> Shape {
+    let progress = (energy / division.max(1e-6)).clamp(0.0, 1.0);
+    let growth = ((progress - GROWTH_START) / (1.0 - GROWTH_START)).clamp(0.0, 1.0);
+    Shape {
+        half_len: HALF_LEN_MIN + HALF_LEN_GROWTH * growth,
+        radius: RADIUS,
+        pinch: ((progress - PINCH_START) / (1.0 - PINCH_START)).clamp(0.0, 1.0),
+    }
+}
+
+/// Taille des cases de la grille des bactéries : la plus grande distance d'interaction entre deux centres,
+/// `2 x (demi-longueur maximale + rayon)`.
+pub const GRID_CASE: u32 = 4;
+/// Déplacement maximal dû à la répulsion en un tick.
+pub const MAX_PUSH: f32 = 0.5;
+/// Sous cette distance entre segments, deux bâtonnets se croisent : ils s'écartent selon leurs centres.
+pub const CROSSING: f32 = 0.05;
+
+/// Capsule d'une bactérie : centre, direction de l'axe, demi-longueur du segment (rayon `RADIUS`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Capsule {
+    pub center: [f32; 2],
+    pub dir: [f32; 2],
+    pub half_len: f32,
+}
+
+pub fn capsule(b: &Bacterium) -> Capsule {
+    Capsule {
+        center: b.pos,
+        dir: [b.angle.cos(), b.angle.sin()],
+        half_len: shape(b.energy, traits(b.genome).division).half_len,
+    }
+}
+
+fn dot(a: [f32; 2], b: [f32; 2]) -> f32 {
+    a[0] * b[0] + a[1] * b[1]
+}
+
+fn sub(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    [a[0] - b[0], a[1] - b[1]]
+}
+
+fn along(p: [f32; 2], d: [f32; 2], t: f32) -> [f32; 2] {
+    [p[0] + d[0] * t, p[1] + d[1] * t]
+}
+
+/// Points les plus proches de deux segments `[a0, a1]` et `[b0, b1]` (Ericson, « Real-Time Collision
+/// Detection », 5.1.9 ; même calcul dans bacteria_push.wgsl).
+pub fn closest_points(
+    a0: [f32; 2],
+    a1: [f32; 2],
+    b0: [f32; 2],
+    b1: [f32; 2],
+) -> ([f32; 2], [f32; 2]) {
+    const EPS: f32 = 1e-8;
+    let (d1, d2, r) = (sub(a1, a0), sub(b1, b0), sub(a0, b0));
+    let (a, e, f) = (dot(d1, d1), dot(d2, d2), dot(d2, r));
+    let (s, t) = if a <= EPS && e <= EPS {
+        (0.0, 0.0)
+    } else if a <= EPS {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = dot(d1, r);
+        if e <= EPS {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = dot(d1, d2);
+            let denom = a * e - b * b;
+            let s = if denom > EPS {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let t = (b * s + f) / e;
+            if t < 0.0 {
+                ((-c / a).clamp(0.0, 1.0), 0.0)
+            } else if t > 1.0 {
+                (((b - c) / a).clamp(0.0, 1.0), 1.0)
+            } else {
+                (s, t)
+            }
+        }
+    };
+    (along(a0, d1, s), along(b0, d2, t))
+}
+
+/// Poussée reçue par `a` de la part de `b` (boîte torique de côté `size`) : `raideur x recouvrement / 2`,
+/// le long de la droite des points les plus proches (des centres si les segments se croisent). Deux centres
+/// confondus se séparent selon la normale de la capsule du plus petit emplacement (`a_first` : c'est `a`),
+/// dans les deux sens : la paire reste symétrique.
+/// Raideur par défaut de la répulsion : un recouvrement se résorbe en quelques ticks, sans à-coups.
+pub const STIFFNESS: f32 = 0.3;
+
+pub fn pair_push(a: &Capsule, b: &Capsule, size: f32, stiffness: f32, a_first: bool) -> [f32; 2] {
+    if stiffness <= 0.0 {
+        return [0.0; 2];
+    }
+    // `b` ramenée à son image la plus proche de `a`.
+    let bc = [
+        a.center[0] + min_image(b.center[0] - a.center[0], size),
+        a.center[1] + min_image(b.center[1] - a.center[1], size),
+    ];
+    let (p, q) = closest_points(
+        along(a.center, a.dir, -a.half_len),
+        along(a.center, a.dir, a.half_len),
+        along(bc, b.dir, -b.half_len),
+        along(bc, b.dir, b.half_len),
+    );
+    let d = sub(p, q);
+    let dist = dot(d, d).sqrt();
+    let rest = 2.0 * RADIUS;
+    if dist >= rest {
+        return [0.0; 2];
+    }
+    // Segments qui se croisent (ou presque) : la direction des points les plus proches n'a plus de sens,
+    // on sépare selon la droite des centres ; centres confondus : selon une normale.
+    let centers = sub(a.center, bc);
+    let center_dist = dot(centers, centers).sqrt();
+    let n = if dist > CROSSING {
+        [d[0] / dist, d[1] / dist]
+    } else if center_dist > 1e-6 {
+        [centers[0] / center_dist, centers[1] / center_dist]
+    } else if a_first {
+        [-a.dir[1], a.dir[0]]
+    } else {
+        [b.dir[1], -b.dir[0]]
+    };
+    let k = stiffness * (rest - dist) * 0.5;
+    [n[0] * k, n[1] * k]
+}
+
+/// Somme bornée (MAX_PUSH) des poussées reçues par l'emplacement `i` de ses voisins de la grille.
+pub fn total_push(
+    i: usize,
+    capsules: &[Capsule],
+    keys: &[u32],
+    grid: &Grid,
+    spec: &Spec,
+    stiffness: f32,
+) -> [f32; 2] {
+    if keys[i] == INVALID {
+        return [0.0; 2];
+    }
+    let mut sum = [0.0f32; 2];
+    for case in spec.neighborhood(keys[i]) {
+        for &j in grid.case(case) {
+            let j = j as usize;
+            if j != i {
+                let p = pair_push(&capsules[i], &capsules[j], spec.size, stiffness, i < j);
+                sum = [sum[0] + p[0], sum[1] + p[1]];
+            }
+        }
+    }
+    let len = dot(sum, sum).sqrt();
+    if len > MAX_PUSH {
+        sum = [sum[0] * MAX_PUSH / len, sum[1] * MAX_PUSH / len];
+    }
+    sum
+}
+
+/// Écart de chaque fille au centre du parent, le long de l'axe : chacune naît sur une moitié du bâtonnet.
+pub fn division_offset(parent: &Bacterium) -> f32 {
+    let s = shape(parent.energy, traits(parent.genome).division);
+    0.5 * (s.half_len + s.radius)
+}
+
 // Modèle CPU de la liste libre, vérifié par `cargo test` ; le self-test contrôle ses invariants sur GPU.
 #[cfg_attr(not(test), allow(dead_code))]
 /// Mélange de l'état aléatoire de l'enfant (= bacteria.wgsl).
 pub const CHILD_RNG_MIX: u32 = 0x9E37_79B9;
 
 /// Division (passe des naissances) : `parent` est l'état après sa mise à jour, `rng` son état aléatoire.
-/// Renvoie le parent (énergie divisée par deux), l'enfant (même position, angle opposé, génome muté,
-/// mémoire héritée) et les états aléatoires de l'enfant et du parent.
-pub fn divide(parent: &Bacterium, rate: f32, rng: u32) -> (Bacterium, Bacterium, u32, u32) {
+/// Renvoie le parent (énergie divisée par deux, avancé d'une demi-moitié dans son cap), l'enfant (reculé
+/// d'autant, angle opposé, génome muté, mémoire héritée) et les états aléatoires de l'enfant et du parent.
+/// Taille de la boîte : `size`.
+pub fn divide(
+    parent: &Bacterium,
+    rate: f32,
+    rng: u32,
+    size: u32,
+) -> (Bacterium, Bacterium, u32, u32) {
     let mut state = rng;
     let genome = mutate(parent.genome, rate, &mut state);
     let energy = parent.energy * 0.5;
+    let o = division_offset(parent);
+    let (dx, dy) = (o * parent.angle.cos(), o * parent.angle.sin());
+    let s = size as f32;
     let child = Bacterium {
-        pos: parent.pos,
+        pos: [wrap(parent.pos[0] - dx, s), wrap(parent.pos[1] - dy, s)],
         angle: wrap(parent.angle + std::f32::consts::PI, std::f32::consts::TAU),
         energy,
         genome,
         memory: parent.memory,
     };
     (
-        Bacterium { energy, ..*parent },
+        Bacterium {
+            pos: [wrap(parent.pos[0] + dx, s), wrap(parent.pos[1] + dy, s)],
+            energy,
+            ..*parent
+        },
         child,
         state ^ CHILD_RNG_MIX,
         state,
@@ -344,14 +545,25 @@ mod tests {
         // Le canal R porte l'excédent de nutriment au-dessus du niveau de base (0 au repos) : seules les
         // sources posées au pinceau nourrissent, le fond de la boîte non.
         let t = traits(DEFAULT_GENOME);
-        let eat =
-            |e: f32| step_bacterium(&bacterium(DEFAULT_GENOME, 1.0), e, 0.0, &PARAMS, 64, &mut 1).2;
+        let eat = |e: f32| {
+            step_bacterium(
+                &bacterium(DEFAULT_GENOME, 1.0),
+                [0.0, 0.0],
+                e,
+                0.0,
+                &PARAMS,
+                64,
+                &mut 1,
+            )
+            .2
+        };
         assert_eq!(eat(0.0), 0.0);
         assert_eq!(eat(-0.5), 0.0);
         assert!((eat(0.5) - 0.5 * t.efficiency).abs() < 1e-6, "{}", eat(0.5));
         assert!((eat(1.0) - 2.0 * eat(0.5)).abs() < 1e-6);
         let (b, _, _) = step_bacterium(
             &bacterium(DEFAULT_GENOME, 1.0),
+            [0.0, 0.0],
             0.5,
             0.0,
             &PARAMS,
@@ -372,16 +584,19 @@ mod tests {
             genome: DEFAULT_GENOME,
             memory: 0.3,
         };
-        let (p, child, child_rng, parent_rng) = divide(&parent, 0.0, 42);
+        let (p, child, child_rng, parent_rng) = divide(&parent, 0.0, 42, 64);
         assert_eq!((p.energy, child.energy), (1.0, 1.0));
-        assert_eq!(child.pos, parent.pos);
+        // Les filles sont sur les deux moitiés du bâtonnet, de part et d'autre du centre du parent.
+        let o = division_offset(&parent);
+        assert!((child.pos[0] - (5.0 - o * 1f32.cos())).abs() < 1e-5);
+        assert!((p.pos[1] - (6.0 + o * 1f32.sin())).abs() < 1e-5);
         assert!((child.angle - (1.0 + std::f32::consts::PI)).abs() < 1e-6);
         assert_eq!((child.genome, child.memory), (DEFAULT_GENOME, 0.3)); // sans mutation
         assert_eq!(child_rng, parent_rng ^ CHILD_RNG_MIX);
         let mut s = 42;
         let _ = mutate(DEFAULT_GENOME, 0.0, &mut s);
         assert_eq!(parent_rng, s); // le parent a consommé les tirages de la mutation
-        let (_, mutated, ..) = divide(&parent, 1.0, 42);
+        let (_, mutated, ..) = divide(&parent, 1.0, 42, 64);
         assert_ne!(mutated.genome, DEFAULT_GENOME);
     }
 
@@ -410,6 +625,7 @@ mod tests {
         // La distance parcourue ne dépend pas de la culbute (seul l'angle change) : elle vaut la vitesse.
         let (b, _, _) = step_bacterium(
             &bacterium(DEFAULT_GENOME, 1.0),
+            [0.0, 0.0],
             1.0,
             0.0,
             &PARAMS,
@@ -425,6 +641,7 @@ mod tests {
         let threshold = traits(DEFAULT_GENOME).division;
         let (_, fate, _) = step_bacterium(
             &bacterium(DEFAULT_GENOME, 0.001),
+            [0.0, 0.0],
             0.0,
             0.0,
             &PARAMS,
@@ -434,6 +651,7 @@ mod tests {
         assert_eq!(fate, Fate::Die);
         let (_, fate, _) = step_bacterium(
             &bacterium(DEFAULT_GENOME, threshold + 0.5),
+            [0.0, 0.0],
             1.0,
             0.0,
             &PARAMS,
@@ -445,13 +663,25 @@ mod tests {
         let fragile = with_gene(DEFAULT_GENOME, RESISTANCE, 0);
         let immune = with_gene(DEFAULT_GENOME, RESISTANCE, 15);
         for seed in 1..50 {
-            let (_, f, _) = step_bacterium(&bacterium(fragile, 1.0), 1.0, 1.0, &PARAMS, 64, &mut {
-                seed
-            });
+            let (_, f, _) = step_bacterium(
+                &bacterium(fragile, 1.0),
+                [0.0, 0.0],
+                1.0,
+                1.0,
+                &PARAMS,
+                64,
+                &mut { seed },
+            );
             assert_eq!(f, Fate::Die, "graine {seed}");
-            let (_, f, _) = step_bacterium(&bacterium(immune, 1.0), 1.0, 1.0, &PARAMS, 64, &mut {
-                seed
-            });
+            let (_, f, _) = step_bacterium(
+                &bacterium(immune, 1.0),
+                [0.0, 0.0],
+                1.0,
+                1.0,
+                &PARAMS,
+                64,
+                &mut { seed },
+            );
             assert_ne!(f, Fate::Die, "graine {seed}");
         }
     }
@@ -499,5 +729,186 @@ mod tests {
             assert_eq!(free.len(), pool.free.len(), "doublon dans la liste libre");
             assert!(free.iter().all(|&s| !pool.alive[s as usize]));
         }
+    }
+
+    fn cap(center: [f32; 2], angle: f32, half_len: f32) -> Capsule {
+        Capsule {
+            center,
+            dir: [angle.cos(), angle.sin()],
+            half_len,
+        }
+    }
+
+    fn close(a: [f32; 2], b: [f32; 2]) -> bool {
+        (a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5
+    }
+
+    #[test]
+    fn points_les_plus_proches_de_deux_segments() {
+        // Croisés en X : ils se touchent au centre.
+        let (p, q) = closest_points([-1.0, -1.0], [1.0, 1.0], [-1.0, 1.0], [1.0, -1.0]);
+        assert!(close(p, [0.0, 0.0]) && close(q, [0.0, 0.0]), "{p:?} {q:?}");
+        // Parallèles décalés : distance 2, n'importe quel couple en face, à la verticale.
+        let (p, q) = closest_points([0.0, 0.0], [4.0, 0.0], [1.0, 2.0], [3.0, 2.0]);
+        assert!(
+            (p[1], q[1]) == (0.0, 2.0) && (p[0] - q[0]).abs() < 1e-5,
+            "{p:?} {q:?}"
+        );
+        // En T : le bout du second contre le milieu du premier.
+        let (p, q) = closest_points([-2.0, 0.0], [2.0, 0.0], [0.5, 1.0], [0.5, 3.0]);
+        assert!(close(p, [0.5, 0.0]) && close(q, [0.5, 1.0]), "{p:?} {q:?}");
+        // Bout à bout dans l'axe.
+        let (p, q) = closest_points([0.0, 0.0], [1.0, 0.0], [3.0, 0.0], [5.0, 0.0]);
+        assert!(close(p, [1.0, 0.0]) && close(q, [3.0, 0.0]), "{p:?} {q:?}");
+        // Segment réduit à un point.
+        let (p, q) = closest_points([0.0, 0.0], [0.0, 0.0], [-1.0, 1.0], [1.0, 1.0]);
+        assert!(close(p, [0.0, 0.0]) && close(q, [0.0, 1.0]), "{p:?} {q:?}");
+    }
+
+    #[test]
+    fn capsule_de_la_forme_dessinee() {
+        let b = Bacterium {
+            pos: [3.0, 4.0],
+            angle: 0.5,
+            energy: 10.0,
+            genome: DEFAULT_GENOME,
+            memory: 0.0,
+        };
+        let c = capsule(&b);
+        assert_eq!(c.center, b.pos);
+        assert!(close(c.dir, [0.5f32.cos(), 0.5f32.sin()]));
+        assert_eq!(
+            c.half_len,
+            shape(b.energy, traits(b.genome).division).half_len
+        );
+    }
+
+    #[test]
+    fn deux_capsules_qui_se_recouvrent_s_ecartent_symetriquement() {
+        let k = 0.8;
+        // Côte à côte, axes parallèles, à 0.6 l'une de l'autre : recouvrement 1 - 0.6 = 0.4.
+        let a = cap([10.0, 10.0], 0.0, 1.0);
+        let b = cap([10.0, 10.6], 0.0, 1.0);
+        let pa = pair_push(&a, &b, 64.0, k, true);
+        let pb = pair_push(&b, &a, 64.0, k, false);
+        assert!(close(pa, [0.0, -k * 0.4 / 2.0]), "{pa:?}");
+        assert!(close(pb, [-pa[0], -pa[1]]), "{pb:?}");
+        // Sans contact, aucune poussée.
+        let far = cap([10.0, 11.2], 0.0, 1.0);
+        assert_eq!(pair_push(&a, &far, 64.0, k, true), [0.0, 0.0]);
+        // Raideur nulle : répulsion coupée.
+        assert_eq!(pair_push(&a, &b, 64.0, 0.0, true), [0.0, 0.0]);
+        // À travers le bord du tore.
+        let edge = cap([0.2, 10.0], std::f32::consts::FRAC_PI_2, 1.0);
+        let other = cap([63.6, 10.0], std::f32::consts::FRAC_PI_2, 1.0);
+        let pe = pair_push(&edge, &other, 64.0, k, true);
+        assert!(pe[0] > 0.0 && pe[1].abs() < 1e-5, "{pe:?}");
+    }
+
+    #[test]
+    fn batonnets_croises_ecartes_selon_les_centres() {
+        // Deux bâtonnets en croix, centres décalés de 0.3 en x : leurs segments se coupent.
+        let a = cap([10.0, 10.0], 0.0, 1.0);
+        let b = cap([10.3, 10.0], std::f32::consts::FRAC_PI_2, 1.0);
+        let p = pair_push(&a, &b, 64.0, 1.0, true);
+        assert!(p[0] < 0.0 && p[1].abs() < 1e-6, "{p:?}");
+        assert!((p[0] + 0.5).abs() < 1e-5, "recouvrement total : {p:?}");
+    }
+
+    #[test]
+    fn axes_confondus_separes_dans_les_deux_sens() {
+        let a = cap([5.0, 5.0], 0.3, 1.0);
+        let pa = pair_push(&a, &a, 64.0, 1.0, true);
+        let pb = pair_push(&a, &a, 64.0, 1.0, false);
+        assert!(pa[0].hypot(pa[1]) > 0.0);
+        assert!(close(pb, [-pa[0], -pa[1]]));
+        // Perpendiculaire à l'axe.
+        assert!((pa[0] * a.dir[0] + pa[1] * a.dir[1]).abs() < 1e-5);
+    }
+
+    #[test]
+    fn poussee_totale_bornee_et_limitee_aux_voisins() {
+        let size = 64;
+        let spec = Spec::new(size, GRID_CASE);
+        // Une capsule au milieu d'un paquet de dix autres presque confondues, et une lointaine.
+        let mut caps = vec![cap([20.0, 20.0], 0.0, 1.0)];
+        for i in 0..10 {
+            caps.push(cap([20.0 + 0.01 * i as f32, 20.05], 0.1 * i as f32, 1.5));
+        }
+        caps.push(cap([50.0, 50.0], 0.0, 1.0));
+        let keys: Vec<u32> = caps.iter().map(|c| spec.key(c.center)).collect();
+        let grid = crate::sim::grid::build(&keys, spec.cases());
+        let p = total_push(0, &caps, &keys, &grid, &spec, 1.0);
+        assert!((p[0].hypot(p[1]) - MAX_PUSH).abs() < 1e-5, "{p:?}");
+        assert_eq!(total_push(11, &caps, &keys, &grid, &spec, 1.0), [0.0, 0.0]);
+        // Une seule voisine : la poussée de la paire, non bornée.
+        let pair = [caps[0], cap([20.0, 20.7], 0.0, 1.0)];
+        let keys2: Vec<u32> = pair.iter().map(|c| spec.key(c.center)).collect();
+        let grid2 = crate::sim::grid::build(&keys2, spec.cases());
+        let expected = pair_push(&pair[0], &pair[1], size as f32, 1.0, true);
+        assert!(close(
+            total_push(0, &pair, &keys2, &grid2, &spec, 1.0),
+            expected
+        ));
+    }
+
+    #[test]
+    fn poussee_appliquee_avant_le_deplacement() {
+        let t = traits(DEFAULT_GENOME);
+        let b = bacterium(DEFAULT_GENOME, 1.0);
+        let (still, _, _) = step_bacterium(&b, [0.0, 0.0], 1.0, 0.0, &PARAMS, 64, &mut 3);
+        let (pushed, _, _) = step_bacterium(&b, [0.25, -0.1], 1.0, 0.0, &PARAMS, 64, &mut 3);
+        assert!((pushed.pos[0] - still.pos[0] - 0.25).abs() < 1e-5);
+        assert!((pushed.pos[1] - still.pos[1] + 0.1).abs() < 1e-5);
+        // La poussée ne coûte pas d'énergie (le déplacement propre, si).
+        assert_eq!(pushed.energy, still.energy);
+        assert!(t.speed > 0.0);
+    }
+
+    #[test]
+    fn les_filles_naissent_sur_les_deux_moities_du_batonnet() {
+        let parent = Bacterium {
+            pos: [30.0, 30.0],
+            angle: 0.9,
+            // Juste au-dessus du seuil, comme une vraie division (le parent est au plus long).
+            energy: 1.05 * traits(DEFAULT_GENOME).division,
+            genome: DEFAULT_GENOME,
+            memory: 0.0,
+        };
+        let s = shape(parent.energy, traits(parent.genome).division);
+        assert!((division_offset(&parent) - 0.5 * (s.half_len + s.radius)).abs() < 1e-6);
+        let (p, child, ..) = divide(&parent, 0.0, 7, 64);
+        let (ca, cb) = (capsule(&p), capsule(&child));
+        // Les filles sont à l'écart l'une de l'autre, le long de l'axe, et ne se recouvrent pas plus que
+        // l'épaisseur d'un rayon.
+        let (x, y) = closest_points(
+            [
+                ca.center[0] - ca.dir[0] * ca.half_len,
+                ca.center[1] - ca.dir[1] * ca.half_len,
+            ],
+            [
+                ca.center[0] + ca.dir[0] * ca.half_len,
+                ca.center[1] + ca.dir[1] * ca.half_len,
+            ],
+            [
+                cb.center[0] - cb.dir[0] * cb.half_len,
+                cb.center[1] - cb.dir[1] * cb.half_len,
+            ],
+            [
+                cb.center[0] + cb.dir[0] * cb.half_len,
+                cb.center[1] + cb.dir[1] * cb.half_len,
+            ],
+        );
+        let gap = (x[0] - y[0]).hypot(x[1] - y[1]);
+        assert!(gap >= RADIUS - 1e-4, "{gap}");
+        let mid = [
+            (p.pos[0] + child.pos[0]) / 2.0,
+            (p.pos[1] + child.pos[1]) / 2.0,
+        ];
+        assert!(close(mid, parent.pos), "{mid:?}");
+        // Le parent avance dans son cap, l'enfant (cap opposé) recule.
+        let ahead = (p.pos[0] - parent.pos[0]) * parent.angle.cos()
+            + (p.pos[1] - parent.pos[1]) * parent.angle.sin();
+        assert!(ahead > 0.0);
     }
 }

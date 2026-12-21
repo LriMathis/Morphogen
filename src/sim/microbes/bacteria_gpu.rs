@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::agents::Trail;
-use super::bacteria::{Bacterium, CAPACITY};
+use super::bacteria::{Bacterium, CAPACITY, GRID_CASE};
+use crate::gpu::binding::{self, Res};
+use crate::sim::grid::Spec;
+use crate::sim::grid_gpu::GridGpu;
 use crate::sim::medium::gpu::Medium;
 use crate::sim::world::{World, shader_module, world_layout_entry};
 
@@ -42,6 +45,12 @@ pub struct Bacteria {
     pub divide_list: wgpu::Buffer,
     pub counters: wgpu::Buffer,
     args: wgpu::Buffer,
+    /// Poussée de la répulsion de chaque emplacement, appliquée par la mise à jour.
+    pub push: wgpu::Buffer,
+    pub grid: GridGpu,
+    push_group: wgpu::BindGroup,
+    keys_pipeline: wgpu::ComputePipeline,
+    push_pipeline: wgpu::ComputePipeline,
     groups: [wgpu::BindGroup; 2],
     args_group: wgpu::BindGroup,
     update: wgpu::ComputePipeline,
@@ -81,6 +90,14 @@ impl Bacteria {
         let divide_list = make("bacteria-divide", capacity * 4, none);
         let counters = make("bacteria-counters", COUNTERS_BYTES, none);
         let args = make("bacteria-args", ARGS_BYTES, wgpu::BufferUsages::INDIRECT);
+        let push = make("bacteria-push", capacity * 8, none);
+        let sim_size = medium.textures[0].width();
+        let grid = GridGpu::new(
+            device,
+            "bacteria-grid",
+            Spec::new(sim_size, GRID_CASE),
+            CAPACITY,
+        );
         let read = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("bacteria-counters-read"),
             size: COUNTERS_BYTES,
@@ -109,6 +126,7 @@ impl Bacteria {
                     },
                     count: None,
                 },
+                storage_entry(9),
             ],
         });
         let args_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -164,6 +182,10 @@ impl Bacteria {
                 binding: 8,
                 resource: wgpu::BindingResource::TextureView(&view),
             });
+            bindings.push(wgpu::BindGroupEntry {
+                binding: 9,
+                resource: push.as_entire_binding(),
+            });
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("bacteria"),
                 layout: &layout,
@@ -190,6 +212,66 @@ impl Bacteria {
             ],
         });
 
+        // Répulsion (bacteria_push.wgsl) : layout à part, pour rester sous 8 storage buffers par passe.
+        let c = wgpu::ShaderStages::COMPUTE;
+        let push_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bacteria-push"),
+            entries: &[
+                world_layout_entry(c),
+                binding::storage(1, c, true),
+                binding::storage(2, c, true),
+                binding::storage(3, c, false),
+                binding::storage(4, c, false),
+                binding::storage(5, c, true),
+                binding::storage(6, c, true),
+                binding::storage(7, c, false),
+                binding::storage(8, c, false),
+            ],
+        });
+        // Capsule de chaque emplacement (centre, demi-axe), écrite par la passe des clés.
+        let capsules = binding::buffer(
+            device,
+            "bacteria-capsules",
+            u64::from(CAPACITY) * 16,
+            wgpu::BufferUsages::empty(),
+        );
+        let push_group = binding::group(
+            device,
+            "bacteria-push",
+            &push_layout,
+            &[
+                (0, Res::Buffer(world.buffer())),
+                (1, Res::Buffer(&state)),
+                (2, Res::Buffer(&genes)),
+                (3, Res::Buffer(&counters)),
+                (4, Res::Buffer(&grid.keys)),
+                (5, Res::Buffer(&grid.start)),
+                (6, Res::Buffer(&grid.sorted)),
+                (7, Res::Buffer(&push)),
+                (8, Res::Buffer(&capsules)),
+            ],
+        );
+        let push_module =
+            shader_module(device, "bacteria-push", include_str!("bacteria_push.wgsl"));
+        let push_constants = [
+            ("SIM_SIZE", f64::from(sim_size)),
+            ("GRID_SIDE", f64::from(grid.spec.side)),
+        ];
+        let keys_pipeline = binding::compute(
+            device,
+            &push_layout,
+            &push_module,
+            "bact_keys",
+            &push_constants,
+        );
+        let push_pipeline = binding::compute(
+            device,
+            &push_layout,
+            &push_module,
+            "bact_push",
+            &push_constants,
+        );
+
         Self {
             update: pipeline(&layout, &module, "update"),
             birth: pipeline(&layout, &module, "birth"),
@@ -202,6 +284,11 @@ impl Bacteria {
             divide_list,
             counters,
             args,
+            push,
+            grid,
+            push_group,
+            keys_pipeline,
+            push_pipeline,
             groups,
             args_group,
             pending_reset: true,
@@ -241,6 +328,8 @@ impl Bacteria {
         queue.write_buffer(&self.state, 0, bytemuck::cast_slice(&state));
         queue.write_buffer(&self.genes, 0, bytemuck::cast_slice(&genes));
         queue.write_buffer(&self.free_list, 0, bytemuck::cast_slice(&free));
+        let no_push = vec![[0.0f32; 2]; population.len()];
+        queue.write_buffer(&self.push, 0, bytemuck::cast_slice(&no_push));
         let counters = [n, CAPACITY - n, 0, n];
         queue.write_buffer(&self.counters, 0, bytemuck::cast_slice(&counters));
         let args = [n.div_ceil(UPDATE_WORKGROUP), 1, 1, 0, 1, 1];
@@ -256,12 +345,33 @@ impl Bacteria {
         pass.dispatch_workgroups_indirect(&self.args, 0);
     }
 
-    /// Un tick : mise à jour, arguments des naissances, naissances (divisions puis ensemencement),
-    /// arguments de la mise à jour suivante. Toutes les tailles de dispatch viennent du GPU.
+    /// Clés, grille et poussées seules (self-test de la répulsion).
+    pub fn encode_repulsion_only(&self, encoder: &mut wgpu::CommandEncoder) {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        self.encode_repulsion(&mut pass, true);
+    }
+
+    /// Clés et grille (si `repulsion`), puis poussées : à zéro sans répulsion, sans lire la grille.
+    fn encode_repulsion(&self, pass: &mut wgpu::ComputePass<'_>, repulsion: bool) {
+        if repulsion {
+            pass.set_bind_group(0, &self.push_group, &[]);
+            pass.set_pipeline(&self.keys_pipeline);
+            pass.dispatch_workgroups_indirect(&self.args, 0);
+            self.grid.encode(pass, &self.args, 0);
+        }
+        pass.set_bind_group(0, &self.push_group, &[]);
+        pass.set_pipeline(&self.push_pipeline);
+        pass.dispatch_workgroups_indirect(&self.args, 0);
+    }
+
+    /// Un tick : répulsion (clés, grille, poussées ; `repulsion` faux : poussées nulles), mise à jour,
+    /// arguments des naissances, naissances (divisions puis ensemencement), arguments de la mise à jour
+    /// suivante. Toutes les tailles de dispatch viennent du GPU.
     pub fn encode(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         medium_state: usize,
+        repulsion: bool,
         timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
     ) {
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -277,6 +387,7 @@ impl Bacteria {
             pass.dispatch_workgroups(1, 1, 1);
             self.pending_reset = false;
         }
+        self.encode_repulsion(&mut pass, repulsion);
         pass.set_bind_group(0, &self.groups[medium_state], &[]);
         pass.set_pipeline(&self.update);
         pass.dispatch_workgroups_indirect(&self.args, 0);

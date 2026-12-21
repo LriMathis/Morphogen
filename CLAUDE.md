@@ -56,18 +56,24 @@ src/
   main.rs                  arguments (--selftest), lancement de l'application
   app.rs                   ApplicationHandler winit : fenêtre, entrées, boucle de frame
   selftest.rs              parité GPU/CPU sans fenêtre
+  selftest_tissue.rs       self-test de l'étape 6 (grille, répulsion, tissus, disques)
   gpu/
     adapter.rs             choix de l'adaptateur (fonction pure, testée)
     context.rs             instance, device, surface optionnelle, perte de device
     profiler.rs            timestamp queries par passe, relecture non bloquante
+    binding.rs             aides de création des bind groups et pipelines de calcul
   sim/
     clock.rs               horloge à pas fixe
     world.rs + .wgsl       WorldParams, l'uniform unique de toutes les passes
     medium/                Gray-Scott, nutriment et toxine : référence CPU (gray_scott.rs), presets, motifs, gpu.rs + medium.wgsl
-    microbes/              Physarum : référence CPU (physarum.rs), agents.rs + agents.wgsl (agents et traces)
+    microbes/              Physarum : référence CPU (physarum.rs), agents.rs + agents.wgsl (agents et traces) ;
+                           bactéries : bacteria.rs (référence, capsules), bacteria_gpu.rs, bacteria(_push, _args).wgsl
+    grid.rs + grid.wgsl    grille spatiale sur des clés (tri par comptage, préfixe par blocs), grid_gpu.rs
+    tissue/                tissus : model.rs (référence CPU), gpu.rs + tissue.wgsl
   render/
     bacillus.rs            forme d'une bactérie en bâtonnet (référence CPU de bacilli.wgsl)
-    post/                  microscope : optics.rs (référence CPU), density, bacilli_cull, bacilli, compose, bloom, finish (.wgsl)
+    cell_disk.rs           disque d'une cellule de tissu (référence CPU de tissue_draw.wgsl)
+    post/                  microscope : optics.rs (référence CPU), density, bacilli_cull, bacilli, tissue_draw, compose, bloom, finish (.wgsl)
   experiment/
     preset.rs              presets texte « clé = valeur » (lecture, écriture, validation)
     limits.rs              plages des réglages, partagées par le panneau et les presets
@@ -303,3 +309,15 @@ Automates cellulaires neuronaux (Growing NCA) ; Lenia ; monde 3D en tranches.
 - 12/12 : en fond noir, le gradient des bâtonnets se prend à un pas de 0,15 cellule (au moins un pixel) et celui de la carte à une cellule : au pas d'une cellule, un bâtonnet large d'une cellule donnait deux silhouettes décalées (origine : relecture de l'étape 5b, confirmée sur un rendu).
 - 12/12 : seuil des bâtonnets au moins x4 : le fondu commence à la moitié, et plus bas presque toute la boîte serait dessinée en bâtonnets (origine : relecture de l'étape 5b).
 - 12/12 : limite connue : un bâtonnet à cheval sur le bord de la boîte n'est dessiné que d'un côté (pas de repli torique), alors que la carte par cellule se replie ; visible seulement avec la vue collée au bord (origine : relecture de l'étape 5b).
+- 12/12 : grille spatiale générique sur un tampon de clés (une passe de clés propre à chaque famille, case de 4 cellules pour les bactéries, 8 pour les tissus), reconstruite à chaque tick par comptage atomique, préfixe exclusif par blocs de 256 et dispersion (origine : plan de l'étape 6).
+- 12/12 : répulsion des bactéries entre capsules de la forme dessinée (des disques laisseraient les bâtonnets se chevaucher au fort zoom) ; les filles naissent sur les deux moitiés du bâtonnet, sinon deux capsules confondues n'ont pas de direction de poussée ; segments qui se croisent : poussée selon la droite des centres (origine : plan de l'étape 6, puis premier self-test de la répulsion).
+- 12/12 : forces des bactéries et des tissus écrites dans un tampon à part puis appliquées par la mise à jour (Jacobi), sans course ; l'ordre de sommation dépend des atomiques de la grille, donc pas de reproductibilité au bit près (origine : plan de l'étape 6).
+- 12/12 : tissus en disques mous sur-amortis ; énergie tirée de A ; division perpendiculaire au gradient de A ; types (bord, tige, cœur) selon une moyenne glissante du B perçu sur un disque de 6 cellules, car lu au centre seul le contraste entre bord et cœur n'était que de 1,5 ; inhibition de contact par la pression ; sécrétion de B par sous-pas, déposée une fois par tick dans la passe nutriment ; interaction bactéries-tissus reportée à l'étape 7 (origine : réglage du test du « fait quand » de l'étape 6).
+- 21/12 : sécrétion par défaut 0,016 et seuils 0,005 et 0,007, réglés à 16 sous-pas comme l'application : à 0,03, B (autocatalytique) s'allumait en tache autour de la souche et toutes les cellules devenaient du cœur ; le test du « fait quand » tourne donc à 16 sous-pas (origine : premier rendu réel de l'étape 6).
+- 21/12 : preset `organisme` (f 0,030, k 0,064 : les graines de B s'éteignent) pour démontrer les tissus ; dans un milieu à taches (mitose, corail), les cellules prises dans une tache sont toutes du cœur (origine : rendu réel de l'étape 6).
+- 21/12 : la répulsion des bactéries parcourt les bactéries dans l'ordre de la grille, lit des capsules précalculées par la passe des clés et rejette les paires par cercles englobants : 1 M de bactéries en colonies denses passent de 22,3 à 1,86 ms (origine : mesure de l'étape 6).
+- 21/12 : tissus dessinés à tout zoom ; leur texture n'entre pas dans les voisins du contraste de phase (pas de halo autour des cellules), limite acceptée faute de besoin visible (origine : plan de l'étape 6).
+- 21/12 : « vider les tissus », un preset chargé ou une nouvelle graine vident les tissus dès la frame suivante, même en pause ou tissus arrêtés ; arrêtés, les tissus restent dessinés, figés (observation d'un tissu fixé), contrairement aux bactéries ; la souche naît au point cliqué (`stem_x`, `stem_y` de `WorldParams`), un clic tissus arrêtés est ignoré (origine : relecture de l'étape 6).
+- 21/12 : un preset dont `tissue_low` dépasse `tissue_high` est refusé, et le panneau ramène le seuil bas sous le haut : sinon plus aucune tige (origine : relecture de l'étape 6).
+- 21/12 : mesures de l'étape 6 sur la RTX 4070 : tissus, 0,33 ms par tick pour 20 000 cellules (budget 2 ms) ; bactéries, 1,86 ms pour 1 M en colonies denses avec répulsion, 0,49 ms sans (origine : banc temporaire de l'étape 6).
+- 21/12 : limites connues des tissus : un disque à cheval sur le bord de la boîte n'est dessiné que d'un côté (comme les bâtonnets) ; là où deux disques de types différents se recouvrent, le pixel prend le type moyen (un bord sur un cœur paraît tige) ; à capacité pleine, une souche demandée est perdue. Les layouts des bactéries (8 storage buffers) sont à la limite par défaut : l'étape 7 devra découper ses passes comme les tissus (origine : relecture de l'étape 6).

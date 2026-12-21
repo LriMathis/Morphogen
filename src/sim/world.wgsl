@@ -50,6 +50,19 @@ struct World {
   view_y: f32,
   view_zoom: f32,
   bacilli_zoom: f32,
+  // répulsion des bactéries et tissus
+  bact_stiffness: f32,
+  tissue_seed: u32,
+  tissue_organism: u32,
+  tissue_stiffness: f32,
+  tissue_adhesion: f32,
+  tissue_growth: f32,
+  tissue_secretion: f32,
+  tissue_low: f32,
+  tissue_high: f32,
+  tissue_upkeep: f32,
+  stem_x: f32,
+  stem_y: f32,
 };
 
 @group(0) @binding(0) var<uniform> world: World;

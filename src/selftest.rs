@@ -22,9 +22,14 @@ use crate::gpu::context::{Gpu, create_instance};
 use crate::gpu::profiler::Profiler;
 use crate::render::bacillus;
 use crate::render::post::{Bacilli, Microscope, Sources, optics};
+use crate::selftest_tissue::{
+    MIN_DISK_PIXELS, MIN_PUSHED, REPULSION_COUNT, TISSUE_TEST_COUNT, TOLERANCE_DISKS,
+    TOLERANCE_PUSH, TOLERANCE_TISSUE, compare_repulsion, compare_tissue_birth,
+    compare_tissue_disks, compare_tissue_lifecycle, compare_tissue_tick,
+};
 use crate::sim::medium::gpu::{InitMode, Medium};
 use crate::sim::medium::gray_scott::{
-    Fields, FieldsMut, apply_brush, feed_trail, nutrient_tick, step_full,
+    Fields, FieldsMut, apply_brush, feed_trail, nutrient_tick, secrete_tick, step_full,
 };
 use crate::sim::medium::patterns::{
     CHEM_INIT_MODE, MIN_ALIVE_B, SELF_TEST_SIZE, SELF_TEST_STEPS, self_test_chem_pattern,
@@ -39,6 +44,8 @@ use crate::sim::microbes::bacteria_gpu::Bacteria;
 use crate::sim::microbes::physarum::{
     JONES, cell, diffuse_decay, in_seed_range, perceived, rand01, step_agent, to_fixed, wrap,
 };
+use crate::sim::tissue::gpu::Tissue;
+use crate::sim::tissue::model::{Cell as TissueCell, SECRETE_SCALE};
 use crate::sim::world::{BrushMode, World};
 use crate::ui::brush::contain_aspect;
 use crate::ui::panel::Settings;
@@ -194,7 +201,7 @@ fn run_inner() -> Result<bool, String> {
     )?;
     let eaten_ok = eaten.max_error < TOLERANCE_F32;
     println!(
-        "[{}] nutriment consommé par les bactéries (f32, {FEED_STEPS} pas) : écart max {:.3e} (tolérance {TOLERANCE_F32:.0e})",
+        "[{}] nutriment consommé par les bactéries et B sécrété par les tissus (f32, {FEED_STEPS} pas) : écart max {:.3e} (tolérance {TOLERANCE_F32:.0e})",
         verdict(eaten_ok),
         eaten.max_error,
     );
@@ -252,7 +259,7 @@ fn run_inner() -> Result<bool, String> {
     );
 
     let mut post_ok = true;
-    let all = optics::DAPI | optics::GFP | optics::RFP | optics::BACT;
+    let all = optics::DAPI | optics::GFP | optics::RFP | optics::BACT | optics::TISSUE;
     for (mode, mask, name) in [
         (optics::BRIGHTFIELD, all, "fond clair"),
         (optics::PHASE, all, "contraste de phase"),
@@ -265,6 +272,8 @@ fn run_inner() -> Result<bool, String> {
             "fluorescence DAPI + RFP",
         ),
         (optics::FLUORESCENCE, optics::GFP, "fluorescence GFP"),
+        (optics::FLUORESCENCE, optics::TISSUE, "fluorescence tissus"),
+        (optics::FLUORESCENCE, optics::BACT, "fluorescence bactéries"),
         (optics::RAW, all, "brut"),
     ] {
         let (error, _) = compare_post(&gpu, mode, mask, 0.0)?;
@@ -404,7 +413,95 @@ fn run_inner() -> Result<bool, String> {
         bacilli.expected,
     );
 
+    let repulsion = compare_repulsion(&gpu)?;
+    let repulsion_ok = repulsion.key_mismatches == 0
+        && repulsion.start_mismatches == 0
+        && repulsion.case_mismatches == 0
+        && repulsion.push_error < TOLERANCE_PUSH
+        && repulsion.pushed > MIN_PUSHED;
+    println!(
+        "[{}] grille et répulsion des bactéries ({REPULSION_COUNT}, dont {} mortes, bords du tore) : clés, \
+         débuts et contenus de cases différents {} / {} / {}, écart max de la poussée {:.2e} (tolérance \
+         {TOLERANCE_PUSH:.0e}), {} bactéries poussées (attendu plus de {MIN_PUSHED})",
+        verdict(repulsion_ok),
+        repulsion.dead,
+        repulsion.key_mismatches,
+        repulsion.start_mismatches,
+        repulsion.case_mismatches,
+        repulsion.push_error,
+        repulsion.pushed,
+    );
+
+    let tissue = compare_tissue_tick(&gpu)?;
+    let tissue_ok = tissue.max_error < TOLERANCE_TISSUE
+        && tissue.mismatches == 0
+        && tissue.secreted_mismatches == 0
+        && tissue.deaths > 0
+        && tissue.divisions > 0
+        && tissue.kinds.iter().skip(1).all(|&k| k > 0);
+    println!(
+        "[{}] tissus, un tick ({TISSUE_TEST_COUNT} cellules, 3 organismes) : écart max position/rayon/énergie/signal \
+         {:.2e} (tolérance {TOLERANCE_TISSUE:.0e}), {} issue(s), type(s) ou aléa(s) différent(s), {} morte(s), {} \
+         division(s), types souche/bord/tige/cœur {:?}, {} texel(s) de sécrétion différent(s)",
+        verdict(tissue_ok),
+        tissue.max_error,
+        tissue.mismatches,
+        tissue.deaths,
+        tissue.divisions,
+        tissue.kinds,
+        tissue.secreted_mismatches,
+    );
+    let tissue_birth = compare_tissue_birth(&gpu)?;
+    let tissue_birth_ok =
+        tissue_birth.max_error < TOLERANCE_TISSUE && tissue_birth.exact_mismatches.is_empty();
+    println!(
+        "[{}] tissus, division perpendiculaire au gradient de A et cellule souche : écart max {:.2e} (tolérance \
+         {TOLERANCE_TISSUE:.0e}){}",
+        verdict(tissue_birth_ok),
+        tissue_birth.max_error,
+        if tissue_birth.exact_mismatches.is_empty() {
+            ", types, organismes et aléas identiques".to_string()
+        } else {
+            format!(
+                ", DIFFÉRENT : {}",
+                tissue_birth.exact_mismatches.join(" ; ")
+            )
+        },
+    );
+
+    let disks = compare_tissue_disks(&gpu)?;
+    let disks_ok = disks.max_error < TOLERANCE_DISKS && disks.covered > MIN_DISK_PIXELS;
+    println!(
+        "[{}] disques des tissus (5 cellules et 1 place libre, écran 3:2, zoom x8, vue décentrée) : écart max \
+         {:.3e} (tolérance {TOLERANCE_DISKS:.0e}), {} pixels couverts (attendu plus de {MIN_DISK_PIXELS})",
+        verdict(disks_ok),
+        disks.max_error,
+        disks.covered,
+    );
+
+    let life = compare_tissue_lifecycle(&gpu)?;
+    let life_ok = life.problems.is_empty() && life.births > 0 && life.deaths > 0;
+    println!(
+        "[{}] tissus, cycle de vie (120 ticks, {} naissance(s), {} mort(s), {} cellule(s) découpée(s) au \
+         scalpel){}",
+        verdict(life_ok),
+        life.births,
+        life.deaths,
+        life.cut,
+        if life.problems.is_empty() {
+            " : une souche par organisme, liste libre cohérente, réinitialisation immédiate"
+                .to_string()
+        } else {
+            format!(" : {}", life.problems.join(" ; "))
+        },
+    );
+
     let passed = bacilli_ok
+        && life_ok
+        && disks_ok
+        && tissue_ok
+        && tissue_birth_ok
+        && repulsion_ok
         && tick_ok
         && birth_ok
         && nutrient_ok
@@ -484,6 +581,7 @@ fn compare_bacilli(gpu: &Gpu) -> Result<BacilliOutcome, String> {
     ];
     let expected = 4;
     bacteria.upload(&gpu.queue, &population, &[1, 2, 3, 4, 5]);
+    let tissue = Tissue::new(&gpu.device, &world, &medium, &trail);
     let microscope = Microscope::new(
         &gpu.device,
         wgpu::TextureFormat::Rgba8Unorm,
@@ -492,6 +590,7 @@ fn compare_bacilli(gpu: &Gpu) -> Result<BacilliOutcome, String> {
             medium: &medium,
             trail: &trail,
             bacteria: &bacteria,
+            tissue: &tissue,
         },
         sw,
         sh,
@@ -543,7 +642,7 @@ fn compare_bacilli(gpu: &Gpu) -> Result<BacilliOutcome, String> {
     })
 }
 
-fn verdict(ok: bool) -> &'static str {
+pub(crate) fn verdict(ok: bool) -> &'static str {
     if ok { "OK" } else { "ÉCHEC" }
 }
 
@@ -600,6 +699,14 @@ fn compare(
     };
     gpu.queue
         .write_buffer(&trail.consumed, 0, bytemuck::cast_slice(&consumed));
+    // B sécrété par des tissus fictifs (même cas que la consommation) : ajouté à B une fois par tick.
+    let secreted: Vec<u32> = if consumption {
+        noise(n * n, 43, 3000.0).iter().map(|v| *v as u32).collect()
+    } else {
+        vec![0; n * n]
+    };
+    gpu.queue
+        .write_buffer(&trail.secreted, 0, bytemuck::cast_slice(&secreted));
     let mut medium = Medium::with_format(&gpu.device, size, format, &world, &trail);
 
     let bytes_per_row = size * texel_bytes;
@@ -641,6 +748,7 @@ fn compare(
     // Passe nutriment du tick (`Medium::encode` la lance avant les sous-pas) : consommation et décroissance.
     if steps > 0 {
         nutrient_tick(&mut r, &consumed, CONSUME_SCALE);
+        secrete_tick(&mut b, &secreted, SECRETE_SCALE);
     }
     let [mut na, mut nb, mut nr, mut ng] = [0; 4].map(|_| vec![0.0; n * n]);
     for _ in 0..steps {
@@ -717,7 +825,7 @@ fn compare(
 }
 
 /// Copie un tampon GPU vers le CPU et attend (self-test seulement, jamais dans la boucle de frame).
-fn read_buffer(gpu: &Gpu, source: &wgpu::Buffer) -> Result<Vec<u8>, String> {
+pub(crate) fn read_buffer(gpu: &Gpu, source: &wgpu::Buffer) -> Result<Vec<u8>, String> {
     let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("selftest-read"),
         size: source.size(),
@@ -776,7 +884,7 @@ fn physarum_rig(gpu: &Gpu) -> PhysarumRig {
 }
 
 /// Valeurs pseudo-aléatoires reproductibles dans [0, scale).
-fn noise(count: usize, seed: u32, scale: f32) -> Vec<f32> {
+pub(crate) fn noise(count: usize, seed: u32, scale: f32) -> Vec<f32> {
     let mut state = seed;
     (0..count).map(|_| rand01(&mut state) * scale).collect()
 }
@@ -957,7 +1065,11 @@ fn compare_agents(gpu: &Gpu) -> Result<AgentsOutcome, String> {
 }
 
 /// Copie une texture 2D vers le CPU (lignes alignées sur 256 octets par construction) et attend.
-fn read_texture(gpu: &Gpu, texture: &wgpu::Texture, texel_bytes: u32) -> Result<Vec<u8>, String> {
+pub(crate) fn read_texture(
+    gpu: &Gpu,
+    texture: &wgpu::Texture,
+    texel_bytes: u32,
+) -> Result<Vec<u8>, String> {
     let size = texture.size();
     let bytes_per_row = size.width * texel_bytes;
     assert_eq!(bytes_per_row % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
@@ -1072,6 +1184,7 @@ fn compare_post_zoomed(gpu: &Gpu, mode: u32, fade_case: bool) -> Result<u8, Stri
     let mut medium = Medium::new(&gpu.device, size, &world, &trail_buffers);
     let bacteria = Bacteria::new(&gpu.device, &world, &medium, &trail_buffers);
     let format = wgpu::TextureFormat::Rgba8Unorm;
+    let tissue = Tissue::new(&gpu.device, &world, &medium, &trail_buffers);
     let microscope = Microscope::new(
         &gpu.device,
         format,
@@ -1080,6 +1193,7 @@ fn compare_post_zoomed(gpu: &Gpu, mode: u32, fade_case: bool) -> Result<u8, Stri
             medium: &medium,
             trail: &trail_buffers,
             bacteria: &bacteria,
+            tissue: &tissue,
         },
         sw,
         sh,
@@ -1125,6 +1239,7 @@ fn compare_post_zoomed(gpu: &Gpu, mode: u32, fade_case: bool) -> Result<u8, Stri
         b: channel(i, 3),
         trail: trail[i],
         bact: [0, 1, 2].map(|c| bact(i, c)),
+        ..Default::default()
     };
     // Carte de densité (density.wgsl) : complète, et sans les bactéries.
     let full = |i: usize| optics::density(cell(i), look.trail_weight);
@@ -1140,6 +1255,7 @@ fn compare_post_zoomed(gpu: &Gpu, mode: u32, fade_case: bool) -> Result<u8, Stri
                 b: bilinear(n, suv, |i| channel(i, 3)),
                 trail: bilinear(n, suv, |i| trail[i]),
                 bact: [0, 1, 2].map(|c| bilinear(n, suv, |i| bact(i, c)) * (1.0 - fade)),
+                ..Default::default()
             };
             let d_at = |dx: i32, dy: i32| {
                 let p = [suv[0] + dx as f32 * texel, suv[1] + dy as f32 * texel];
@@ -1184,6 +1300,10 @@ fn compare_post_zoomed(gpu: &Gpu, mode: u32, fade_case: bool) -> Result<u8, Stri
 /// traces sont nulles : en fond clair, la scène vaut LIGHT partout, et le niveau 0 du bloom vaut
 /// `bloom_of_uniform(LIGHT)` ; seul le centre de l'oculaire (r < 0.75) est comparé.
 /// Renvoie l'écart de l'image finale (niveaux de 8 bits) et, si `bloom > 0`, l'écart relatif du niveau 0.
+/// Cellules de tissu du contrôle de composition, et pixels couverts au minimum.
+const TISSUE_POST_CELLS: usize = 120;
+const TISSUE_POST_MIN_PIXELS: usize = 1500;
+
 fn compare_post(gpu: &Gpu, mode: u32, fluo_mask: u32, bloom: f32) -> Result<(u8, f32), String> {
     let n = SELF_TEST_SIZE;
     let size = n as u32;
@@ -1237,6 +1357,24 @@ fn compare_post(gpu: &Gpu, mode: u32, fluo_mask: u32, bloom: f32) -> Result<(u8,
     let mut medium = Medium::new(&gpu.device, size, &world, &trail_buffers);
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let bacteria = Bacteria::new(&gpu.device, &world, &medium, &trail_buffers);
+    let mut tissue = Tissue::new(&gpu.device, &world, &medium, &trail_buffers);
+    // Cellules de tissu des 4 types (aucune pour le bloom) : la composition les lit dans tous les modes.
+    if bloom == 0.0 {
+        let xs = noise(TISSUE_POST_CELLS, 61, n as f32);
+        let ys = noise(TISSUE_POST_CELLS, 62, n as f32);
+        let radii = noise(TISSUE_POST_CELLS, 63, 1.5);
+        let cells: Vec<TissueCell> = (0..TISSUE_POST_CELLS)
+            .map(|i| TissueCell {
+                pos: [xs[i], ys[i]],
+                radius: 1.5 + radii[i],
+                energy: 0.5,
+                kind: (i % 4) as u32,
+                organism: 1,
+                signal: 0.0,
+            })
+            .collect();
+        tissue.upload(&gpu.queue, &cells, &vec![0; TISSUE_POST_CELLS]);
+    }
     let microscope = Microscope::new(
         &gpu.device,
         format,
@@ -1245,6 +1383,7 @@ fn compare_post(gpu: &Gpu, mode: u32, fluo_mask: u32, bloom: f32) -> Result<(u8,
             medium: &medium,
             trail: &trail_buffers,
             bacteria: &bacteria,
+            tissue: &tissue,
         },
         size,
         size,
@@ -1281,11 +1420,43 @@ fn compare_post(gpu: &Gpu, mode: u32, fluo_mask: u32, bloom: f32) -> Result<(u8,
     let state = read_texture(gpu, medium.current_texture(), 8)?;
     let state: &[u16] = bytemuck::cast_slice(&state);
     let channel = |i: usize, c: usize| half::f16::from_bits(state[i * 4 + c]).to_f32();
-    let sample = |i: usize| optics::Sample {
-        a: channel(i, 2),
-        b: channel(i, 3),
-        trail: trail[i],
-        bact: [0, 1, 2].map(|c| bact_color[i * 3 + c] as f32 / optics::COLOR_SCALE),
+    // Texture des tissus relue : une cellule par pixel, le centre d'un pixel lit son texel exact, et les voisins
+    // du fond noir (pas d'un pixel) celui du pixel voisin, borné au bord de l'écran (ClampToEdge).
+    let tissue_texels = read_texture(gpu, microscope.tissue_texture(), 8)?;
+    let tissue_texels: &[u16] = bytemuck::cast_slice(&tissue_texels);
+    let tissue_at = |x: i32, y: i32| -> [f32; 3] {
+        let (x, y) = (x.clamp(0, n as i32 - 1), y.clamp(0, n as i32 - 1));
+        let i = (y as usize * n + x as usize) * 4;
+        std::array::from_fn(|c| half::f16::from_bits(tissue_texels[i + c]).to_f32())
+    };
+    let tissue_density = |x, y| optics::tissue_density(tissue_at(x, y));
+    let tissue_covered = (0..n * n)
+        .filter(|&i| tissue_at((i % n) as i32, (i / n) as i32)[0] > 0.0)
+        .count();
+    if bloom == 0.0 && tissue_covered < TISSUE_POST_MIN_PIXELS {
+        return Err(format!(
+            "composition : {tissue_covered} pixels de tissu seulement, la comparaison ne prouve rien"
+        ));
+    }
+    let sample = |i: usize| {
+        let (x, y) = ((i % n) as i32, (i / n) as i32);
+        optics::Sample {
+            a: channel(i, 2),
+            b: channel(i, 3),
+            trail: trail[i],
+            bact: [0, 1, 2].map(|c| bact_color[i * 3 + c] as f32 / optics::COLOR_SCALE),
+            tissue: tissue_at(x, y),
+            tissue_grad: [
+                (tissue_density(x + 1, y) - tissue_density(x - 1, y)) * 0.5,
+                (tissue_density(x, y + 1) - tissue_density(x, y - 1)) * 0.5,
+            ],
+        }
+    };
+    // Densité des voisins du contraste de phase et du fond noir : sans les tissus (carte de densité).
+    let neighbor = |i: usize| optics::Sample {
+        tissue: [0.0; 3],
+        tissue_grad: [0.0; 2],
+        ..sample(i)
     };
     let image = read_texture(gpu, &target, 4)?;
     let level0 = if bloom > 0.0 {
@@ -1310,7 +1481,7 @@ fn compare_post(gpu: &Gpu, mode: u32, fluo_mask: u32, bloom: f32) -> Result<(u8,
             let i = y * n + x;
             let d_at = |dx: i32, dy: i32| {
                 let j = wrap(y as i32 + dy) * n + wrap(x as i32 + dx);
-                optics::density(sample(j), look.trail_weight)
+                optics::density(neighbor(j), look.trail_weight)
             };
             // La scène est stockée en rgba16float : même arrondi côté CPU.
             let scene =
@@ -1512,7 +1683,8 @@ fn compare_bacteria_tick(gpu: &Gpu) -> Result<BacteriaTickOutcome, String> {
         let (cx, cy) = cell(b.pos[0], b.pos[1], size);
         let c = (cy * size + cx) as usize;
         let mut rng = rngs[i];
-        let (next, fate, eaten) = step_bacterium(b, r[c], g[c], &params, size, &mut rng);
+        let (next, fate, eaten) =
+            step_bacterium(b, [0.0, 0.0], r[c], g[c], &params, size, &mut rng);
         outcome.consumed_cpu += u64::from((eaten * CONSUME_SCALE + 0.5) as u32);
         let gpu_fate = if genes[i][3] == 0 {
             Fate::Die
@@ -1584,7 +1756,7 @@ fn compare_bacteria_pool(gpu: &Gpu) -> Result<PoolOutcome, String> {
         world.upload(&gpu.queue);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         trail.clear_bacteria(&mut encoder);
-        bacteria.encode(&mut encoder, medium.current, None);
+        bacteria.encode(&mut encoder, medium.current, true, None);
         medium.encode(&mut encoder, 4, None);
         gpu.queue.submit([encoder.finish()]);
     }
@@ -1702,7 +1874,7 @@ fn compare_bacteria_birth(gpu: &Gpu) -> Result<BirthOutcome, String> {
         }
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         medium.encode(&mut encoder, 0, None);
-        bacteria.encode(&mut encoder, medium.current, None);
+        bacteria.encode(&mut encoder, medium.current, true, None);
         gpu.queue.submit([encoder.finish()]);
         let state = read_buffer(gpu, &bacteria.state)?;
         let state: &[[f32; 4]] = bytemuck::cast_slice(&state);
@@ -1713,11 +1885,12 @@ fn compare_bacteria_birth(gpu: &Gpu) -> Result<BirthOutcome, String> {
             let (cx, cy) = cell(parent.pos[0], parent.pos[1], size);
             let c = (cy * size + cx) as usize;
             let mut rng = parent_rng;
-            let (next, fate, _) = step_bacterium(&parent, r[c], g[c], &params, size, &mut rng);
+            let (next, fate, _) =
+                step_bacterium(&parent, [0.0, 0.0], r[c], g[c], &params, size, &mut rng);
             if fate != Fate::Divide {
                 return Err(format!("cas de division mal construit : issue {fate:?}"));
             }
-            let (p, child, child_rng, p_rng) = divide(&next, mutation, rng);
+            let (p, child, child_rng, p_rng) = divide(&next, mutation, rng, size);
             check("parent", state[0], genes[0], &p, p_rng);
             check("enfant", state[1], genes[1], &child, child_rng);
         } else {

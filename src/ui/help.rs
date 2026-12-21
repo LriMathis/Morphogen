@@ -48,8 +48,9 @@ pub const BRUSH_MODE: Help = Help {
            Ensemencer : replace 2048 agents par frame dans le disque. Nutriment : double le feed local, \
            les motifs y poussent plus vite ; il diffuse puis revient lentement à la normale. Toxine : tue B \
            et fait fuir les agents ; elle diffuse et s'estompe. Gomme : remet le milieu à neuf et efface \
-           les traces dans le disque. Bactéries : jusqu'à 1024 bactéries par frame, chacune d'une couleur \
-           de lignée tirée au hasard.",
+           les traces et les cellules de tissu dans le disque (scalpel). Bactéries : jusqu'à 1024 bactéries \
+           par frame, chacune d'une couleur de lignée tirée au hasard. Cellule souche : une par clic, au \
+           centre du pinceau, qui fonde un nouvel organisme.",
 };
 pub const SENSOR_ANGLE: Help = Help {
     label: "angle des capteurs (°)",
@@ -111,7 +112,8 @@ pub const MODE: Help = Help {
 pub const CHANNELS: Help = Help {
     label: "canaux",
     text: "Fluorescence seulement. DAPI (bleu) marque le morphogène B, GFP (vert) les traces de Physarum, RFP \
-           (rouge) le nutriment consommé (1 − A), « bactéries » leur couleur de lignée. Les canaux \
+           (rouge) le nutriment consommé (1 − A), « bactéries » leur couleur de lignée, « tissus » une couleur \
+           par type (souche blanche, bord vert, tige orangée, cœur magenta), leurs noyaux en DAPI. Les canaux \
            s'additionnent ; en isoler un aide à lire l'image.",
 };
 pub const EXPOSURE: Help = Help {
@@ -184,6 +186,61 @@ pub const BACTERIA_RESET: Help = Help {
     text: "Supprime toutes les bactéries. Les ensemencer ensuite avec le pinceau « bactéries ».",
 };
 
+pub const BACT_STIFFNESS: Help = Help {
+    label: "raideur des bactéries",
+    text: "Force avec laquelle deux bactéries qui se chevauchent se repoussent, selon leur forme de \
+           bâtonnet : les colonies s'étalent en tapis au lieu de s'empiler. À 0, la répulsion est coupée \
+           (et la grille spatiale n'est plus reconstruite).",
+};
+
+// Tissus : disques mous, division orientée, drapeau français, sécrétion de B.
+pub const TISSUE_ON: Help = Help {
+    label: "tissus actifs",
+    text: "Met en marche ou arrête les tissus. Poser une cellule souche avec le pinceau « cellule souche » \
+           (une par clic) : elle grandit, se divise perpendiculairement au gradient de A et donne un \
+           organisme dont les cellules se différencient selon le morphogène B qu'elles perçoivent.",
+};
+pub const TISSUE_STIFFNESS: Help = Help {
+    label: "raideur des tissus",
+    text: "Répulsion de deux cellules qui se recouvrent. Plus haut : un tissu ferme qui pousse en \
+           s'étalant ; plus bas : des cellules qui s'écrasent les unes contre les autres.",
+};
+pub const TISSUE_ADHESION: Help = Help {
+    label: "adhésion",
+    text: "Attraction entre cellules voisines d'un même organisme, propre à chaque paire de types. À 0, \
+           les cellules se séparent après la division ; plus haut, l'organisme reste compact.",
+};
+pub const TISSUE_GROWTH: Help = Help {
+    label: "croissance",
+    text: "Croissance du rayon par tick, modulée par le type et freinée par la pression des voisines \
+           (inhibition de contact). Une cellule se divise en deux filles d'aire égale au rayon 3.",
+};
+pub const TISSUE_SECRETION: Help = Help {
+    label: "sécrétion de B",
+    text: "Morphogène B sécrété par chaque cellule et par sous-pas. B diffuse, réagit avec A (Gray-Scott) et \
+           revient différencier les cellules : c'est la boucle de rétroaction. Trop haut, la réaction \
+           s'emballe, consomme A et affame le tissu.",
+};
+pub const TISSUE_LOW: Help = Help {
+    label: "seuil bord / tige",
+    text: "Drapeau français de Wolpert : sous ce seuil de B perçu (moyenne lissée sur un disque de 6 \
+           cellules), une cellule devient du bord (épithélium) ; au-dessus, de la tige.",
+};
+pub const TISSUE_HIGH: Help = Help {
+    label: "seuil tige / cœur",
+    text: "Au-dessus de ce seuil de B perçu, une cellule devient du cœur. Le centre d'un organisme, qui \
+           reçoit la sécrétion de toutes ses voisines, passe en cœur le premier.",
+};
+pub const TISSUE_UPKEEP: Help = Help {
+    label: "entretien",
+    text: "Énergie dépensée par cellule et par tick ; elle se nourrit de A. Plus haut, les cellules d'un \
+           milieu appauvri meurent (apoptose) et le tissu se creuse.",
+};
+pub const TISSUE_RESET: Help = Help {
+    label: "vider les tissus",
+    text: "Supprime toutes les cellules de tissu. En poser de nouvelles avec le pinceau « cellule souche ».",
+};
+
 // Expérience : reproductibilité et partage.
 pub const SEED: Help = Help {
     label: "graine",
@@ -240,7 +297,27 @@ pub const SECTIONS: &[(&str, &[Help])] = &[
     ),
     (
         "Bactéries",
-        &[BACTERIA_ON, MUTATION, MOVE_COST, BACTERIA_RESET],
+        &[
+            BACTERIA_ON,
+            MUTATION,
+            MOVE_COST,
+            BACT_STIFFNESS,
+            BACTERIA_RESET,
+        ],
+    ),
+    (
+        "Tissus",
+        &[
+            TISSUE_ON,
+            TISSUE_STIFFNESS,
+            TISSUE_ADHESION,
+            TISSUE_GROWTH,
+            TISSUE_SECRETION,
+            TISSUE_LOW,
+            TISSUE_HIGH,
+            TISSUE_UPKEEP,
+            TISSUE_RESET,
+        ],
     ),
     (
         "Expérience",
@@ -333,6 +410,16 @@ mod tests {
             "mutation",
             "coût du mouvement",
             "vider les bactéries",
+            "raideur des bactéries",
+            "tissus actifs",
+            "raideur des tissus",
+            "adhésion",
+            "croissance",
+            "sécrétion de B",
+            "seuil bord / tige",
+            "seuil tige / cœur",
+            "entretien",
+            "vider les tissus",
         ] {
             assert!(labels.contains(&expected), "aide manquante : {expected}");
         }

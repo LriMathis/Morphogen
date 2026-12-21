@@ -3,8 +3,11 @@
 use crate::experiment::limits;
 use crate::render::post::optics;
 use crate::sim::medium::presets::PRESETS;
-use crate::sim::microbes::bacteria::CAPACITY as BACTERIA_CAPACITY;
+use crate::sim::microbes::bacteria::{CAPACITY as BACTERIA_CAPACITY, STIFFNESS as BACT_STIFFNESS};
 use crate::sim::microbes::physarum::{AgentParams, JONES};
+use crate::sim::tissue::model::{
+    CAPACITY as TISSUE_CAPACITY, DEFAULT_PARAMS as TISSUE, TissueParams,
+};
 use crate::sim::world::BrushMode;
 use crate::ui::help::{self, Help};
 
@@ -49,6 +52,20 @@ pub struct Settings {
     pub move_cost: f32,
     /// Canal de fluorescence des bactéries.
     pub bact_fluo: bool,
+    /// Raideur de la répulsion entre bactéries (0 : coupée).
+    pub bact_stiffness: f32,
+    pub tissue_on: bool,
+    /// Canal de fluorescence des tissus.
+    pub tissue_fluo: bool,
+    pub tissue_stiffness: f32,
+    pub tissue_adhesion: f32,
+    pub tissue_growth: f32,
+    /// B sécrété par cellule et par sous-pas.
+    pub tissue_secretion: f32,
+    /// Seuils du drapeau français sur le B perçu : bord sous `low`, cœur au-dessus de `high`.
+    pub tissue_low: f32,
+    pub tissue_high: f32,
+    pub tissue_upkeep: f32,
     /// Zoom à partir duquel les bactéries sont des bâtonnets (affichage, hors presets).
     pub bacilli_zoom: f32,
     pub show_help: bool,
@@ -85,6 +102,19 @@ impl Settings {
             | bit(self.gfp, optics::GFP)
             | bit(self.rfp, optics::RFP)
             | bit(self.bact_fluo, optics::BACT)
+            | bit(self.tissue_fluo, optics::TISSUE)
+    }
+
+    pub fn tissue_params(&self) -> TissueParams {
+        TissueParams {
+            stiffness: self.tissue_stiffness,
+            adhesion: self.tissue_adhesion,
+            growth: self.tissue_growth,
+            secretion: self.tissue_secretion,
+            low: self.tissue_low,
+            high: self.tissue_high,
+            upkeep: self.tissue_upkeep,
+        }
     }
 
     pub fn agent_params(&self) -> AgentParams {
@@ -136,6 +166,16 @@ impl Default for Settings {
             mutation: 0.02,
             move_cost: 0.01,
             bact_fluo: true,
+            bact_stiffness: BACT_STIFFNESS,
+            tissue_on: true,
+            tissue_fluo: true,
+            tissue_stiffness: TISSUE.stiffness,
+            tissue_adhesion: TISSUE.adhesion,
+            tissue_growth: TISSUE.growth,
+            tissue_secretion: TISSUE.secretion,
+            tissue_low: TISSUE.low,
+            tissue_high: TISSUE.high,
+            tissue_upkeep: TISSUE.upkeep,
             bacilli_zoom: 8.0,
             show_help: false,
         }
@@ -157,6 +197,9 @@ pub struct Stats {
     pub gpu_finish_ms: f32,
     /// NaN quand la passe est sautée.
     pub gpu_bacilli_ms: f32,
+    pub gpu_tissue_ms: f32,
+    pub gpu_tissue_draw_ms: f32,
+    pub tissue_alive: u32,
     /// Grossissement courant de la vue.
     pub zoom: f32,
 }
@@ -177,6 +220,7 @@ pub struct Actions {
     pub refresh_presets: bool,
     pub capture: bool,
     pub bacteria_reset: bool,
+    pub tissue_reset: bool,
     pub reset_view: bool,
 }
 
@@ -254,6 +298,7 @@ pub fn show(
                     (BrushMode::Toxin, "toxine"),
                     (BrushMode::Eraser, "gomme"),
                     (BrushMode::Bacteria, "bactéries"),
+                    (BrushMode::Stem, "cellule souche"),
                 ] {
                     actions.params_changed |= ui
                         .radio_value(&mut s.brush_mode, mode, name)
@@ -318,6 +363,11 @@ pub fn show(
                 } else {
                     ms(stats.gpu_bacilli_ms)
                 }
+            ));
+            ui.label(format!(
+                "GPU tissus : {} (par tick), dessin {}",
+                ms(stats.gpu_tissue_ms),
+                ms(stats.gpu_tissue_draw_ms)
             ));
         });
     egui::Window::new("Physarum")
@@ -389,6 +439,7 @@ pub fn show(
                         (&mut s.gfp, "GFP"),
                         (&mut s.rfp, "RFP"),
                         (&mut s.bact_fluo, "bactéries"),
+                        (&mut s.tissue_fluo, "tissus"),
                     ] {
                         changed |= ui
                             .checkbox(on, name)
@@ -464,6 +515,13 @@ pub fn show(
                 &help::MOVE_COST,
                 Some(3),
             );
+            changed |= slider(
+                ui,
+                &mut s.bact_stiffness,
+                limits::BACT_STIFFNESS,
+                &help::BACT_STIFFNESS,
+                Some(2),
+            );
             ui.label(format!("population : {}", stats.bacteria_alive));
             if stats.bacteria_alive >= BACTERIA_CAPACITY {
                 ui.label("capacité atteinte : plus aucune naissance ni ensemencement");
@@ -471,6 +529,68 @@ pub fn show(
             actions.bacteria_reset = ui
                 .button(help::BACTERIA_RESET.label)
                 .on_hover_text(help::BACTERIA_RESET.text)
+                .clicked();
+            actions.world_changed |= changed;
+        });
+    egui::Window::new("Tissus")
+        .default_pos([340.0, 470.0])
+        .resizable(false)
+        .show(ctx, |ui| {
+            let mut changed = false;
+            changed |= ui
+                .checkbox(&mut s.tissue_on, help::TISSUE_ON.label)
+                .on_hover_text(help::TISSUE_ON.text)
+                .changed();
+            for (value, range, h, decimals) in [
+                (
+                    &mut s.tissue_stiffness,
+                    limits::TISSUE_STIFFNESS,
+                    &help::TISSUE_STIFFNESS,
+                    2,
+                ),
+                (
+                    &mut s.tissue_adhesion,
+                    limits::TISSUE_ADHESION,
+                    &help::TISSUE_ADHESION,
+                    2,
+                ),
+                (
+                    &mut s.tissue_growth,
+                    limits::TISSUE_GROWTH,
+                    &help::TISSUE_GROWTH,
+                    3,
+                ),
+                (
+                    &mut s.tissue_secretion,
+                    limits::TISSUE_SECRETION,
+                    &help::TISSUE_SECRETION,
+                    3,
+                ),
+                (&mut s.tissue_low, limits::TISSUE_LOW, &help::TISSUE_LOW, 3),
+                (
+                    &mut s.tissue_high,
+                    limits::TISSUE_HIGH,
+                    &help::TISSUE_HIGH,
+                    3,
+                ),
+                (
+                    &mut s.tissue_upkeep,
+                    limits::TISSUE_UPKEEP,
+                    &help::TISSUE_UPKEEP,
+                    4,
+                ),
+            ] {
+                changed |= slider(ui, value, range, h, Some(decimals));
+            }
+            // Seuils jamais inversés (le preset refuse aussi ce cas) : le seuil bas suit le haut.
+            s.tissue_low = s.tissue_low.min(s.tissue_high);
+            ui.label(format!("cellules : {}", stats.tissue_alive));
+            if stats.tissue_alive >= TISSUE_CAPACITY {
+                ui.label("capacité atteinte : plus aucune division");
+            }
+            actions.tissue_reset = ui
+                .button(help::TISSUE_RESET.label)
+                .on_hover_text(help::TISSUE_RESET.text)
                 .clicked();
             actions.world_changed |= changed;
         });
@@ -595,6 +715,9 @@ mod tests {
                 gpu_bloom_ms: 0.0,
                 gpu_finish_ms: 0.0,
                 gpu_bacilli_ms: f32::NAN,
+                gpu_tissue_ms: f32::NAN,
+                gpu_tissue_draw_ms: f32::NAN,
+                tissue_alive: 0,
                 zoom: 1.0,
             };
             let _ = show(ui.ctx(), &mut s, &stats, &mut exp);
@@ -620,9 +743,11 @@ mod tests {
         assert_eq!(s.render_mode(), optics::PHASE);
         s.raw = true;
         assert_eq!(s.render_mode(), optics::RAW);
-        let all = optics::DAPI | optics::GFP | optics::RFP | optics::BACT;
+        let all = optics::DAPI | optics::GFP | optics::RFP | optics::BACT | optics::TISSUE;
         assert_eq!(s.fluo_mask(), all);
         s.gfp = false;
+        assert_eq!(s.fluo_mask(), all & !optics::GFP);
+        s.tissue_fluo = false;
         assert_eq!(s.fluo_mask(), optics::DAPI | optics::RFP | optics::BACT);
         s.bact_fluo = false;
         assert_eq!(s.fluo_mask(), optics::DAPI | optics::RFP);

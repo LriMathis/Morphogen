@@ -6,7 +6,9 @@
 @group(0) @binding(2) var dst: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(3) var<storage, read> trail: array<f32>;
 @group(0) @binding(4) var<storage, read> consumed: array<u32>; // nutriment mangé par les bactéries
+@group(0) @binding(5) var<storage, read> secreted: array<u32>; // B sécrété par les tissus
 const CONSUME_SCALE = 4096.0; // = CONSUME_SCALE de bacteria.rs
+const SECRETE_SCALE = 65536.0; // = SECRETE_SCALE de tissue/model.rs
 const NUTRIENT_DECAY_TICK = 0.003; // = NUTRIENT_DECAY_TICK de gray_scott.rs
 
 // Canaux : r = nutriment, g = toxine, b = morphogène A, a = morphogène B.
@@ -104,8 +106,9 @@ fn init_main(@builtin(global_invocation_id) gid: vec3u) {
   textureStore(dst, c, state);
 }
 
-// Passe nutriment, une fois par tick avant les sous-pas (`nutrient_tick` de gray_scott.rs) : tout ce que les
-// bactéries ont mangé est retiré d'un coup, puis l'excédent décroît relativement. Une soustraction répartie
+// Passe nutriment, une fois par tick avant les sous-pas (`nutrient_tick` puis `secrete_tick` de gray_scott.rs) :
+// tout ce que les bactéries ont mangé est retiré d'un coup, puis l'excédent décroît relativement ; le B sécrété
+// par les tissus pendant le tick est ajouté. Une soustraction répartie
 // sur les sous-pas, ou un retour vers une valeur de base, serait perdue dans l'arrondi du f16.
 @compute @workgroup_size(8, 8)
 fn nutrient_main(@builtin(global_invocation_id) gid: vec3u) {
@@ -115,5 +118,6 @@ fn nutrient_main(@builtin(global_invocation_id) gid: vec3u) {
   var v = textureLoad(src, c, 0);
   let eaten = f32(consumed[c.y * size.x + c.x]) / CONSUME_SCALE;
   v.x = max(v.x - eaten, 0.0) * (1.0 - NUTRIENT_DECAY_TICK);
+  v.w = v.w + f32(secreted[c.y * size.x + c.x]) / SECRETE_SCALE;
   textureStore(dst, c, v);
 }

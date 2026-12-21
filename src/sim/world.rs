@@ -3,6 +3,7 @@
 
 use super::medium::gray_scott::Params;
 use super::microbes::physarum::AgentParams;
+use super::tissue::model::TissueParams;
 
 /// Source WGSL de la structure, à préfixer aux shaders qui lisent `world`.
 pub const WORLD_WGSL: &str = include_str!("world.wgsl");
@@ -17,6 +18,8 @@ pub enum BrushMode {
     Toxin = 3,
     Eraser = 4,
     Bacteria = 5,
+    /// Une cellule souche de tissu par clic (nouvel organisme).
+    Stem = 6,
 }
 
 /// Miroir de `struct World` (world.wgsl).
@@ -83,6 +86,25 @@ pub struct WorldParams {
     pub view_zoom: f32,
     /// Zoom à partir duquel les bactéries sont entièrement dessinées en bâtonnets (fondu depuis la moitié).
     pub bacilli_zoom: f32,
+    // répulsion des bactéries et tissus (étape 6)
+    /// Raideur de la répulsion entre bactéries (0 : coupée).
+    pub bact_stiffness: f32,
+    /// Cellules souches posées à ce tick (0 ou 1, au pinceau).
+    pub tissue_seed: u32,
+    /// Numéro d'organisme de la prochaine cellule souche.
+    pub tissue_organism: u32,
+    pub tissue_stiffness: f32,
+    pub tissue_adhesion: f32,
+    pub tissue_growth: f32,
+    pub tissue_secretion: f32,
+    /// Seuils du drapeau français sur B.
+    pub tissue_low: f32,
+    pub tissue_high: f32,
+    pub tissue_upkeep: f32,
+    /// Point cliqué avec le pinceau « cellule souche » (cellules) : la souche y naît, même si le curseur a
+    /// bougé avant le tick qui la pose.
+    pub stem_x: f32,
+    pub stem_y: f32,
 }
 
 impl WorldParams {
@@ -92,6 +114,16 @@ impl WorldParams {
         self.da = p.da;
         self.db = p.db;
         self.dt = p.dt;
+    }
+
+    pub fn set_tissue(&mut self, p: &TissueParams) {
+        self.tissue_stiffness = p.stiffness;
+        self.tissue_adhesion = p.adhesion;
+        self.tissue_growth = p.growth;
+        self.tissue_secretion = p.secretion;
+        self.tissue_low = p.low;
+        self.tissue_high = p.high;
+        self.tissue_upkeep = p.upkeep;
     }
 
     pub fn set_agents(&mut self, p: &AgentParams) {

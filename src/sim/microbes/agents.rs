@@ -8,8 +8,9 @@ use crate::sim::world::{World, shader_module, world_layout_entry};
 const AGENT_WORKGROUP: u32 = 256;
 const GRID_WORKGROUP: u32 = 8;
 
-/// Cartes par cellule des microbes (`size` x `size`), créées avant le milieu et le microscope qui les lisent :
-/// traces de Physarum et leur dépôt, nutriment consommé et couleur de lignée des bactéries.
+/// Cartes par cellule des microbes et des tissus (`size` x `size`), créées avant le milieu et le microscope qui
+/// les lisent : traces de Physarum et leur dépôt, nutriment consommé et couleur de lignée des bactéries, B
+/// sécrété par les tissus.
 pub struct Trail {
     pub map: wgpu::Buffer,
     tmp: wgpu::Buffer,
@@ -18,6 +19,8 @@ pub struct Trail {
     pub consumed: wgpu::Buffer,
     /// Couleur de lignée des bactéries, 3 u32 par cellule (virgule fixe), lue par le microscope.
     pub bact_color: wgpu::Buffer,
+    /// B sécrété par les tissus pendant le tick (virgule fixe), ajouté à B par le milieu.
+    pub secreted: wgpu::Buffer,
     pub size: u32,
 }
 
@@ -33,6 +36,11 @@ impl Trail {
     pub fn clear_bacteria(&self, encoder: &mut wgpu::CommandEncoder) {
         encoder.clear_buffer(&self.consumed, 0, None);
         encoder.clear_buffer(&self.bact_color, 0, None);
+    }
+
+    /// Début de tick des tissus : la sécrétion ne vaut que pour le tick en cours.
+    pub fn clear_tissue(&self, encoder: &mut wgpu::CommandEncoder) {
+        encoder.clear_buffer(&self.secreted, 0, None);
     }
 
     pub fn new(device: &wgpu::Device, size: u32) -> Self {
@@ -54,6 +62,7 @@ impl Trail {
             deposit: make("trail-deposit"),
             consumed: make("bacteria-consumed"),
             bact_color: make_sized("bacteria-color", bytes * 3),
+            secreted: make("tissue-secreted"),
             size,
         }
     }

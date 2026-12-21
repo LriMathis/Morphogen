@@ -19,3 +19,8 @@ codegen-units = 1
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# Les tests CPU des modèles (croissance d'un organisme sur 1000 ticks de Gray-Scott) sont lents sans
+# optimisation ; opt-level 1 garde les assertions de débordement et les validations wgpu.
+[profile.test]
+opt-level = 1

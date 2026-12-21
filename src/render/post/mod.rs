@@ -10,6 +10,7 @@ use crate::sim::medium::gpu::Medium;
 use crate::sim::microbes::agents::Trail;
 use crate::sim::microbes::bacteria::CAPACITY;
 use crate::sim::microbes::bacteria_gpu::Bacteria;
+use crate::sim::tissue::gpu::Tissue;
 use crate::sim::world::{World, shader_module};
 
 pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -136,6 +137,9 @@ struct SizeDependent {
     /// Bâtonnets à la taille de l'écran, lus par la composition.
     bacilli: wgpu::Texture,
     bacilli_view: wgpu::TextureView,
+    /// Cellules de tissu à la taille de l'écran, lues par la composition.
+    tissue: wgpu::Texture,
+    tissue_view: wgpu::TextureView,
     /// Un bind group de composition par texture d'état du milieu.
     compose: [wgpu::BindGroup; 2],
     mip_views: Vec<wgpu::TextureView>,
@@ -174,6 +178,9 @@ pub struct Microscope {
     finish_pipeline: wgpu::RenderPipeline,
     bacilli_pipeline: wgpu::RenderPipeline,
     bacilli_group: wgpu::BindGroup,
+    tissue_pipeline: wgpu::RenderPipeline,
+    tissue_group: wgpu::BindGroup,
+    tissue_draw_args: wgpu::Buffer,
     density_pipeline: wgpu::ComputePipeline,
     density_groups: [wgpu::BindGroup; 2],
     sim_size: u32,
@@ -203,6 +210,7 @@ pub struct Sources<'a> {
     pub medium: &'a Medium,
     pub trail: &'a Trail,
     pub bacteria: &'a Bacteria,
+    pub tissue: &'a Tissue,
 }
 
 impl Microscope {
@@ -218,6 +226,7 @@ impl Microscope {
             medium,
             trail,
             bacteria,
+            tissue,
         } = sources;
         // Côté de la boîte en cellules.
         let sim_size = medium.textures[0].width();
@@ -265,6 +274,7 @@ impl Microscope {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
                     count: None,
                 },
+                texture_entry(9),
             ],
         });
         // Carte de densité (density.wgsl) : à la taille de la simulation, recalculée à chaque frame.
@@ -611,6 +621,73 @@ impl Microscope {
                 },
             ],
         });
+        // Cellules de tissu (tissue_draw.wgsl) : même cible et même mélange additif que les bâtonnets.
+        let tissue_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tissue-draw"),
+            entries: &[uniform_entry(0), vertex_storage(1), vertex_storage(2)],
+        });
+        let tissue_module = shader_module(device, "tissue-draw", include_str!("tissue_draw.wgsl"));
+        let tissue_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("tissue-draw"),
+                bind_group_layouts: &[Some(&tissue_layout)],
+                ..Default::default()
+            });
+        let tissue_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("tissue-draw"),
+            layout: Some(&tissue_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &tissue_module,
+                entry_point: Some("vs_tissue"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &constants,
+                    ..Default::default()
+                },
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &tissue_module,
+                entry_point: Some("fs_tissue"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &constants,
+                    ..Default::default()
+                },
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: HDR_FORMAT,
+                    blend: Some(wgpu::BlendState {
+                        color: additive.color,
+                        alpha: additive.color,
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let tissue_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tissue-draw"),
+            layout: &tissue_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: world.buffer().as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: tissue.body.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: tissue.info.as_entire_binding(),
+                },
+            ],
+        });
         let inputs = SizedInputs {
             world: world.buffer().clone(),
             clamp: device.create_sampler(&wgpu::SamplerDescriptor {
@@ -644,6 +721,9 @@ impl Microscope {
             finish_pipeline,
             bacilli_pipeline,
             bacilli_group,
+            tissue_pipeline,
+            tissue_group,
+            tissue_draw_args: tissue.draw_args.clone(),
             density_pipeline,
             density_groups,
             sim_size,
@@ -674,6 +754,33 @@ impl Microscope {
     /// Texture des bâtonnets (relue par le self-test).
     pub fn bacilli_texture(&self) -> &wgpu::Texture {
         &self.sized.bacilli
+    }
+
+    /// Texture des tissus (relue par le self-test).
+    pub fn tissue_texture(&self) -> &wgpu::Texture {
+        &self.sized.tissue
+    }
+
+    /// Cellules de tissu : quads instanciés jusqu'au plus haut emplacement (`draw_indirect`), à chaque frame
+    /// et à tout zoom ; sans cellule, le dessin est vide et la texture seulement vidée.
+    pub fn encode_tissue(&self, encoder: &mut wgpu::CommandEncoder, profiler: &Profiler) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("tissue-draw"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.sized.tissue_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            timestamp_writes: profiler.render_writes(Pass::TissueDraw, true, true),
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.tissue_pipeline);
+        pass.set_bind_group(0, &self.tissue_group, &[]);
+        pass.draw_indirect(&self.tissue_draw_args, 0);
     }
 
     /// Bâtonnets : quads instanciés, nombre d'instances écrit par le GPU (`draw_indirect`).
@@ -730,6 +837,7 @@ impl Microscope {
         profiler: &Profiler,
     ) {
         self.encode_bacilli(encoder, bacilli, profiler);
+        self.encode_tissue(encoder, profiler);
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("density"),
@@ -806,6 +914,8 @@ impl SizedInputs {
         let scene_view = hdr_texture(device, width, height).create_view(&Default::default());
         let bacilli = hdr_texture(device, width, height);
         let bacilli_view = bacilli.create_view(&Default::default());
+        let tissue = hdr_texture(device, width, height);
+        let tissue_view = tissue.create_view(&Default::default());
         let compose_group = |state: usize| {
             let view = self.medium[state].create_view(&Default::default());
             device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -847,6 +957,10 @@ impl SizedInputs {
                     wgpu::BindGroupEntry {
                         binding: 8,
                         resource: wgpu::BindingResource::Sampler(&self.nearest),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::TextureView(&tissue_view),
                     },
                 ],
             })
@@ -942,6 +1056,8 @@ impl SizedInputs {
             scene_view,
             bacilli,
             bacilli_view,
+            tissue,
+            tissue_view,
             compose,
             mip_views,
             bloom0: mips[0].clone(),

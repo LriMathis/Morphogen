@@ -8,6 +8,7 @@
 @group(0) @binding(6) var clamp_samp: sampler;
 @group(0) @binding(7) var density_map: texture_2d<f32>; // density.wgsl : r = B + traces, g = bactéries
 @group(0) @binding(8) var nearest_samp: sampler; // non filtrant, Repeat : pour textureGather
+@group(0) @binding(9) var tissue: texture_2d<f32>; // cellules de tissu (tissue_draw.wgsl), à l'écran
 
 // Constantes d'optics.rs.
 const LIGHT = vec3f(1.0, 0.97, 0.92);
@@ -27,6 +28,33 @@ const BACT_OD = 1.5;
 const BACT_DENSITY = 0.3;
 const FLUO_BACT = 0.6;
 const COLOR_SCALE = 256.0;
+const TISSUE_EOSIN = array<f32, 4>(0.8, 1.4, 1.0, 2.0);
+const TISSUE_HEMA = 3.0;
+const TISSUE_DENSITY = 0.18;
+const TISSUE_NUCLEUS_DENSITY = 0.09;
+const TISSUE_COLOR = array<vec3f, 4>(
+  vec3f(0.85, 0.85, 0.85),
+  vec3f(0.25, 1.0, 0.45),
+  vec3f(1.0, 0.75, 0.2),
+  vec3f(1.0, 0.25, 0.65),
+);
+const FLUO_TISSUE = 0.5;
+const FLUO_NUCLEUS = 0.8;
+
+// Texel des tissus sous un point de la boîte (`Sample::tissue`).
+fn tissue_at(suv: vec2f) -> vec3f {
+  return textureSampleLevel(tissue, clamp_samp, box_to_view(suv), 0.0).rgb;
+}
+
+// = optics::tissue_kind.
+fn tissue_kind(t: vec3f) -> u32 {
+  return u32(clamp(round(t.z * 3.0 / max(t.x, 1e-6)), 0.0, 3.0));
+}
+
+// = optics::tissue_density.
+fn tissue_density(t: vec3f) -> f32 {
+  return t.x * TISSUE_DENSITY + t.y * TISSUE_NUCLEUS_DENSITY;
+}
 
 fn cell_index(c: vec2i, size: i32) -> u32 {
   let w = ((c % size) + size) % size; // repli torique, comme l'adressage Repeat de l'échantillonneur
@@ -157,11 +185,14 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let t = trail_at(suv);
   let w = world.trail_weight;
   let bact = bact_at(suv);
+  let tis = tissue_at(suv);
+  let kind = tissue_kind(tis);
   var color: vec3f;
   switch world.mode {
     case 0u: { // fond clair
       let bact_od = BACT_OD * (1.3 * amount(bact) - bact);
-      color = LIGHT * exp(-((EPS_H * (b * H_SCALE) + EPS_E * (t * w)) + bact_od));
+      let od = (EPS_H * (b * H_SCALE) + EPS_E * (t * w)) + bact_od;
+      color = LIGHT * exp(-(od + (EPS_E * (tis.x * TISSUE_EOSIN[kind]) + EPS_H * (tis.y * TISSUE_HEMA))));
     }
     case 1u: { // contraste de phase
       var sum = 0.0;
@@ -172,7 +203,7 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
           sum += density_map_at(suv + vec2f(f32(dx), f32(dy)) * texel, true);
         }
       }
-      let shift = PHASE_K * (sum / 25.0 - (b + t * w + amount(bact) * BACT_DENSITY));
+      let shift = PHASE_K * (sum / 25.0 - ((b + t * w + amount(bact) * BACT_DENSITY) + tissue_density(tis)));
       color = max(PHASE_GRAY + shift, vec3f(0.0));
     }
     case 2u: { // fond noir
@@ -180,11 +211,14 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
       let fade = bacilli_fade();
       var gx = (map_density_at(suv + vec2f(texel, 0.0), fade) - map_density_at(suv - vec2f(texel, 0.0), fade)) * 0.5;
       var gy = (map_density_at(suv + vec2f(0.0, texel), fade) - map_density_at(suv - vec2f(0.0, texel), fade)) * 0.5;
+      let h = rod_step();
       if (fade > 0.0) {
-        let h = rod_step();
         gx += fade * (rods_density_at(suv + vec2f(h, 0.0)) - rods_density_at(suv - vec2f(h, 0.0))) * 0.5;
         gy += fade * (rods_density_at(suv + vec2f(0.0, h)) - rods_density_at(suv - vec2f(0.0, h))) * 0.5;
       }
+      // Tissus au même pas fin que les bâtonnets (`Sample::tissue_grad`).
+      gx += (tissue_density(tissue_at(suv + vec2f(h, 0.0))) - tissue_density(tissue_at(suv - vec2f(h, 0.0)))) * 0.5;
+      gy += (tissue_density(tissue_at(suv + vec2f(0.0, h))) - tissue_density(tissue_at(suv - vec2f(0.0, h)))) * 0.5;
       color = DARK_COLOR * (sqrt(gx * gx + gy * gy) * DARK_K);
     }
     case 3u: { // fluorescence
@@ -193,11 +227,14 @@ fn fs_main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
       let gfp = GFP_COLOR * (t * w * select(0.0, 1.0, (m & 2u) != 0u));
       let rfp = RFP_COLOR * (max(1.0 - a, 0.0) * FLUO_A * select(0.0, 1.0, (m & 4u) != 0u));
       let fluo_bact = bact * (FLUO_BACT * select(0.0, 1.0, (m & 8u) != 0u));
-      color = ((dapi + gfp) + rfp) + fluo_bact;
+      let nuclei = DAPI_COLOR * (tis.y * FLUO_NUCLEUS * select(0.0, 1.0, (m & 1u) != 0u));
+      let cells = TISSUE_COLOR[kind] * (tis.x * FLUO_TISSUE * select(0.0, 1.0, (m & 16u) != 0u));
+      color = (((dapi + gfp) + rfp) + fluo_bact) + (nuclei + cells);
     }
     default: { // brut
       let glow = 1.0 - exp(-w * t);
-      color = (palette(clamp(b * 3.0, 0.0, 1.0)) + vec3f(1.0, 0.62, 0.22) * glow) + bact;
+      color = (palette(clamp(b * 3.0, 0.0, 1.0)) + vec3f(1.0, 0.62, 0.22) * glow)
+        + (bact + TISSUE_COLOR[kind] * (tis.x * FLUO_TISSUE));
     }
   }
   return vec4f(min(color, vec3f(60000.0)), 1.0); // = HDR_MAX d'optics.rs

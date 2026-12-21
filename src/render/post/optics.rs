@@ -16,6 +16,8 @@ pub const GFP: u32 = 2;
 pub const RFP: u32 = 4;
 /// Bactéries : leur propre couleur de lignée.
 pub const BACT: u32 = 8;
+/// Tissus : une couleur par type (leurs noyaux sont dans le canal DAPI).
+pub const TISSUE: u32 = 16;
 /// Virgule fixe de la couleur des bactéries (= bacteria.wgsl).
 pub const COLOR_SCALE: f32 = 256.0;
 
@@ -27,6 +29,10 @@ pub struct Sample {
     pub trail: f32,
     /// Couleur de lignée cumulée des bactéries de la cellule (en unités de bactérie : couleur / COLOR_SCALE).
     pub bact: Rgb,
+    /// Texel des tissus sous le point (`cell_disk::texel`) : corps, noyau, code du type.
+    pub tissue: Rgb,
+    /// Gradient de la densité des tissus au pas fin (fond noir), différences centrées.
+    pub tissue_grad: [f32; 2],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +65,32 @@ pub const BACT_OD: f32 = 1.5;
 pub const BACT_DENSITY: f32 = 0.3;
 /// Modéré : au-delà, ACES compresse les lignées vers le blanc (constaté sur un rendu réel).
 pub const FLUO_BACT: f32 = 0.6;
+
+/// Tissus : éosine du cytoplasme par type (souche, bord, tige, cœur), hématoxyline du noyau.
+pub const TISSUE_EOSIN: [f32; 4] = [0.8, 1.4, 1.0, 2.0];
+pub const TISSUE_HEMA: f32 = 3.0;
+/// Densité du corps et du noyau (contraste de phase, fond noir).
+pub const TISSUE_DENSITY: f32 = 0.18;
+pub const TISSUE_NUCLEUS_DENSITY: f32 = 0.09;
+/// Fluorescence par type, gain des types et des noyaux (DAPI).
+pub const TISSUE_COLOR: [Rgb; 4] = [
+    [0.85, 0.85, 0.85],
+    [0.25, 1.0, 0.45],
+    [1.0, 0.75, 0.2],
+    [1.0, 0.25, 0.65],
+];
+pub const FLUO_TISSUE: f32 = 0.5;
+pub const FLUO_NUCLEUS: f32 = 0.8;
+
+/// Type dominant d'un texel des tissus (le code est la moyenne pondérée de type / 3).
+pub fn tissue_kind(t: Rgb) -> usize {
+    (t[2] * 3.0 / t[0].max(1e-6)).round().clamp(0.0, 3.0) as usize
+}
+
+/// Densité des tissus d'un texel.
+pub fn tissue_density(t: Rgb) -> f32 {
+    t[0] * TISSUE_DENSITY + t[1] * TISSUE_NUCLEUS_DENSITY
+}
 
 /// Quantité de bactéries d'une cellule : le canal le plus fort de leur couleur cumulée.
 pub fn bact_amount(c: Rgb) -> f32 {
@@ -181,6 +213,8 @@ pub fn compose(look: &Look, center: Sample, d_at: impl Fn(i32, i32) -> f32) -> R
 
 fn compose_unbounded(look: &Look, center: Sample, d_at: impl Fn(i32, i32) -> f32) -> Rgb {
     let w = look.trail_weight;
+    let tissue = center.tissue;
+    let kind = tissue_kind(tissue);
     match look.mode {
         BRIGHTFIELD => {
             // Une bactérie absorbe le complément de sa couleur (et un peu de tout) : elle paraît de sa teinte.
@@ -193,6 +227,14 @@ fn compose_unbounded(look: &Look, center: Sample, d_at: impl Fn(i32, i32) -> f32
                 ),
                 bact_od,
             );
+            // Tissus : cytoplasme à l'éosine (selon le type), noyau à l'hématoxyline.
+            let od = add(
+                od,
+                add(
+                    scale(EPS_E, tissue[0] * TISSUE_EOSIN[kind]),
+                    scale(EPS_H, tissue[1] * TISSUE_HEMA),
+                ),
+            );
             let t = beer_lambert(od);
             [0, 1, 2].map(|i| LIGHT[i] * t[i])
         }
@@ -204,12 +246,13 @@ fn compose_unbounded(look: &Look, center: Sample, d_at: impl Fn(i32, i32) -> f32
                     sum += d_at(dx, dy);
                 }
             }
-            let shift = PHASE_K * (sum / 25.0 - density(center, w));
+            // Les voisins ne voient pas les tissus (pas de halo) : seul le centre s'assombrit.
+            let shift = PHASE_K * (sum / 25.0 - (density(center, w) + tissue_density(tissue)));
             PHASE_GRAY.map(|g| (g + shift).max(0.0))
         }
         DARKFIELD => {
-            let gx = (d_at(1, 0) - d_at(-1, 0)) * 0.5;
-            let gy = (d_at(0, 1) - d_at(0, -1)) * 0.5;
+            let gx = (d_at(1, 0) - d_at(-1, 0)) * 0.5 + center.tissue_grad[0];
+            let gy = (d_at(0, 1) - d_at(0, -1)) * 0.5 + center.tissue_grad[1];
             scale(DARK_COLOR, (gx * gx + gy * gy).sqrt() * DARK_K)
         }
         FLUORESCENCE => {
@@ -218,7 +261,9 @@ fn compose_unbounded(look: &Look, center: Sample, d_at: impl Fn(i32, i32) -> f32
             let gfp = scale(GFP_COLOR, center.trail * w * on(GFP));
             let rfp = scale(RFP_COLOR, (1.0 - center.a).max(0.0) * FLUO_A * on(RFP));
             let bact = scale(center.bact, FLUO_BACT * on(BACT));
-            add(add(add(dapi, gfp), rfp), bact)
+            let nuclei = scale(DAPI_COLOR, tissue[1] * FLUO_NUCLEUS * on(DAPI));
+            let cells = scale(TISSUE_COLOR[kind], tissue[0] * FLUO_TISSUE * on(TISSUE));
+            add(add(add(add(dapi, gfp), rfp), bact), add(nuclei, cells))
         }
         _ => {
             let glow = 1.0 - (-w * center.trail).exp();
@@ -227,7 +272,10 @@ fn compose_unbounded(look: &Look, center: Sample, d_at: impl Fn(i32, i32) -> f32
                     palette((center.b * 3.0).clamp(0.0, 1.0)),
                     scale([1.0, 0.62, 0.22], glow),
                 ),
-                center.bact,
+                add(
+                    center.bact,
+                    scale(TISSUE_COLOR[kind], tissue[0] * FLUO_TISSUE),
+                ),
             )
         }
     }
@@ -258,7 +306,56 @@ mod tests {
         b: 0.0,
         trail: 0.0,
         bact: [0.0; 3],
+        tissue: [0.0; 3],
+        tissue_grad: [0.0; 2],
     };
+
+    #[test]
+    fn tissus_visibles_dans_chaque_mode() {
+        // Cœur (type 3) avec son noyau : corps 1, noyau 1, code 3 / 3.
+        let core = Sample {
+            tissue: [1.0, 1.0, 1.0],
+            ..EMPTY
+        };
+        let edge = Sample {
+            tissue: [0.6, 0.0, 0.2],
+            tissue_grad: [0.05, 0.0],
+            ..EMPTY
+        };
+        assert_eq!(tissue_kind(core.tissue), 3);
+        assert_eq!(tissue_kind(edge.tissue), 1);
+        assert_eq!(tissue_kind([0.0; 3]), 0);
+        let empty = |mode| compose(&look(mode), EMPTY, |_, _| 0.0);
+        // Fond clair : la cellule absorbe (éosine et hématoxyline).
+        let bf = compose(&look(BRIGHTFIELD), core, |_, _| 0.0);
+        assert!(
+            bf.iter().zip(empty(BRIGHTFIELD)).all(|(c, e)| *c < e),
+            "{bf:?}"
+        );
+        // Contraste de phase : plus dense que son voisinage, donc plus sombre.
+        let ph = compose(&look(PHASE), core, |_, _| 0.0);
+        assert!(ph[1] < empty(PHASE)[1], "{ph:?}");
+        // Fond noir : le bord de la cellule diffuse.
+        let df = compose(&look(DARKFIELD), edge, |_, _| 0.0);
+        assert!(df.iter().all(|c| *c > 0.0), "{df:?}");
+        // Fluorescence : couleur du type (cœur magenta) sur le canal TISSUE, noyau en DAPI.
+        let fl = |mask| {
+            compose(
+                &Look {
+                    fluo_mask: mask,
+                    ..look(FLUORESCENCE)
+                },
+                core,
+                |_, _| 0.0,
+            )
+        };
+        let kind = fl(TISSUE);
+        assert!(kind[0] > kind[1] && kind[2] > kind[1], "{kind:?}");
+        assert!(fl(DAPI)[2] > 0.0 && fl(0) == [0.0; 3]);
+        // Brut : visible aussi.
+        let raw = compose(&look(RAW), core, |_, _| 0.0);
+        assert!(raw != empty(RAW), "{raw:?}");
+    }
 
     #[test]
     fn aces_nul_monotone_borne_et_valeur_de_reference() {
@@ -405,6 +502,7 @@ mod tests {
             b: 0.3,
             trail: 40.0,
             bact: [0.2, 0.9, 0.4],
+            ..EMPTY
         };
         let with = |mask| {
             compose(
