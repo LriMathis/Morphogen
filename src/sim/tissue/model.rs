@@ -734,9 +734,10 @@ mod tests {
         let (mut a, mut b) = (vec![1.0; n], vec![0.0; n]);
         let (mut r, mut g) = (vec![0.0; n], vec![0.0; n]);
         let (mut a2, mut b2, mut r2, mut g2) = (a.clone(), b.clone(), r.clone(), g.clone());
+        // Milieu du preset livré `organisme` (presets/organisme.morpho).
         let medium = Params {
-            f: 0.03,
-            k: 0.062,
+            f: ORGANISM_F,
+            k: ORGANISM_K,
             da: DA,
             db: DB,
             dt: 1.0,
@@ -804,8 +805,26 @@ mod tests {
     }
 
     #[test]
+    fn le_preset_organisme_reprend_le_milieu_du_test() {
+        let text = std::fs::read_to_string("presets/organisme.morpho").unwrap();
+        let value = |key: &str| -> f32 {
+            text.lines()
+                .find_map(|l| l.strip_prefix(&format!("{key} = ")))
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        assert_eq!((value("f"), value("k")), (ORGANISM_F, ORGANISM_K));
+    }
+
+    /// Milieu du preset `organisme` : les graines de B s'éteignent, seule la sécrétion des tissus en produit.
+    const ORGANISM_F: f32 = 0.03;
+    const ORGANISM_K: f32 = 0.064;
+
+    #[test]
     fn une_souche_donne_un_organisme_a_trois_types() {
-        let cells = grow_organism(64, 1000, 16);
+        const SIZE: u32 = 96;
+        let cells = grow_organism(SIZE, 1000, 16);
         let mut kinds = [0usize; KINDS];
         for c in &cells {
             kinds[c.kind as usize] += 1;
@@ -816,16 +835,18 @@ mod tests {
             cells.len()
         );
         assert!(
-            kinds[EPITHELIUM as usize] > 0 && kinds[STALK as usize] > 0 && kinds[CORE as usize] > 0,
+            kinds[EPITHELIUM as usize] >= 3
+                && kinds[STALK as usize] >= 3
+                && kinds[CORE as usize] >= 3,
             "types {kinds:?}"
         );
-        // Un seul organisme, compact : toutes les cellules restent près du centre.
-        let mid = 32.0;
-        assert!(
-            cells
-                .iter()
-                .all(|c| (c.pos[0] - mid).hypot(c.pos[1] - mid) < 30.0)
-        );
+        // Un seul organisme, compact : il ne touche pas le bord de la boîte (repli torique).
+        let mid = SIZE as f32 / 2.0;
+        let extent = cells
+            .iter()
+            .map(|c| (c.pos[0] - mid).hypot(c.pos[1] - mid))
+            .fold(0.0, f32::max);
+        assert!(extent < mid - 4.0, "étendue {extent}, types {kinds:?}");
         let _ = rand01;
     }
 }

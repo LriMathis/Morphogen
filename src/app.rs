@@ -88,8 +88,9 @@ struct State {
     /// Change à chaque frame d'ensemencement : les bactéries semées ne se ressemblent pas.
     bacteria_salt: u32,
     tissue: Tissue,
-    /// Clic du pinceau « cellule souche » en attente d'un tick (une souche par clic, même en pause).
-    pending_stem: bool,
+    /// Point cliqué avec le pinceau « cellule souche », en attente d'un tick (une souche par clic, même en
+    /// pause). Ignoré si les tissus sont arrêtés au moment du clic.
+    pending_stem: Option<[f32; 2]>,
     /// Numéro du dernier organisme fondé : l'adhésion ne joue qu'à l'intérieur d'un organisme.
     organisms: u32,
     /// Sécrétion des tissus à vider une fois (tissus arrêtés ou vidés).
@@ -252,7 +253,7 @@ impl State {
             bacteria,
             bacteria_salt: 0,
             tissue,
-            pending_stem: false,
+            pending_stem: None,
             organisms: 0,
             clear_tissue_map: false,
             microscope,
@@ -351,8 +352,8 @@ impl State {
                     if !response.consumed && !self.egui_ctx.egui_wants_pointer_input() =>
                 {
                     self.brush.set_active(true);
-                    if self.settings.brush_mode == BrushMode::Stem {
-                        self.pending_stem = true;
+                    if self.settings.brush_mode == BrushMode::Stem && self.settings.tissue_on {
+                        self.pending_stem = Some([self.brush.x, self.brush.y]);
                     }
                 }
                 ElementState::Released => self.brush.set_active(false),
@@ -614,12 +615,21 @@ impl State {
         }
         // Cellule souche : une par clic, posée au premier tick qui suit ; le GPU n'en pose qu'une par
         // numéro d'organisme, même si la frame compte plusieurs ticks.
-        let stem = ticks > 0 && self.settings.tissue_on && std::mem::take(&mut self.pending_stem);
-        if stem && inside {
+        if !self.settings.tissue_on {
+            self.pending_stem = None;
+        }
+        let in_box = |p: [f32; 2]| p.iter().all(|v| (0.0..SIM_SIZE as f32).contains(v));
+        let stem = if ticks > 0 {
+            self.pending_stem.take()
+        } else {
+            None
+        };
+        if let Some(at) = stem.filter(|p| in_box(*p)) {
             self.organisms = self.organisms.wrapping_add(1).max(1);
             let w = self.world.edit();
             w.tissue_seed = 1;
             w.tissue_organism = self.organisms;
+            [w.stem_x, w.stem_y] = at;
         } else if self.world.params().tissue_seed != 0 {
             self.world.edit().tissue_seed = 0;
         }
@@ -679,6 +689,8 @@ impl State {
         let bacteria_on = ticks > 0 && self.settings.bacteria_on;
         let tissue_on = ticks > 0 && self.settings.tissue_on;
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        // Tissus vidés (bouton, preset, graine) : appliqué dès cette frame, même en pause ou arrêtés.
+        self.tissue.encode_pending_reset(&mut encoder);
         if std::mem::take(&mut self.clear_trail) {
             self.trail.clear(&mut encoder);
         }

@@ -16,12 +16,13 @@ use crate::sim::microbes::bacteria::{Bacterium, GRID_CASE, capsule, total_push};
 use crate::sim::microbes::bacteria_gpu::Bacteria;
 use crate::sim::microbes::physarum::{cell, rand01, wrap};
 use crate::sim::tissue::gpu::{FREE, Tissue};
+use crate::sim::tissue::model::CAPACITY;
 use crate::sim::tissue::model::{
     Cell, DIVIDE_RADIUS, Fate as TissueFate, GRID_CASE as TISSUE_GRID_CASE, KINDS, Motion, STEM,
     TissueParams, divide as tissue_divide, motion, sample as tissue_sample, secretion_fixed, stem,
     stem_rng, step_cell,
 };
-use crate::sim::world::World;
+use crate::sim::world::{BrushMode, World};
 use crate::ui::brush::contain_aspect;
 use crate::ui::view::{View, screen_to_sim};
 
@@ -346,7 +347,9 @@ pub fn compare_tissue_birth(gpu: &Gpu) -> Result<TissueBirthOutcome, String> {
             let w = world.edit();
             w.tissue_seed = 1;
             w.tissue_organism = organism;
-            [w.brush_x, w.brush_y] = brush;
+            // La souche va au point cliqué, pas sous le pinceau (le curseur a pu bouger depuis le clic).
+            [w.stem_x, w.stem_y] = brush;
+            [w.brush_x, w.brush_y] = [10.0, 10.0];
         }
         // Au bord du carré du motif : gradient de A non nul, axe de division imposé par lui.
         let parent = Cell {
@@ -363,7 +366,12 @@ pub fn compare_tissue_birth(gpu: &Gpu) -> Result<TissueBirthOutcome, String> {
             if case == "division" {
                 tissue.upload(&gpu.queue, &[parent], &[parent_rng]);
             } else {
-                tissue.upload(&gpu.queue, &[], &[]);
+                // Deux cellules déjà là, loin de la souche : elle prend l'emplacement 2 (terme `slot` de l'aléa).
+                let far = |x| Cell {
+                    pos: [x, 110.0],
+                    ..stem([0.0, 0.0], 1)
+                };
+                tissue.upload(&gpu.queue, &[far(20.0), far(40.0)], &[1, 2]);
             }
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             medium.encode(&mut encoder, 0, None);
@@ -409,7 +417,7 @@ pub fn compare_tissue_birth(gpu: &Gpu) -> Result<TissueBirthOutcome, String> {
             check("mère", 0, &p0, p_rng);
             check("fille", 1, &child, child_rng);
         } else {
-            check("souche", 0, &stem(brush, organism), stem_rng(organism, 0));
+            check("souche", 2, &stem(brush, organism), stem_rng(organism, 2));
         }
     }
     Ok(outcome)
@@ -521,4 +529,185 @@ pub fn compare_tissue_disks(gpu: &Gpu) -> Result<DiskOutcome, String> {
         }
     }
     Ok(outcome)
+}
+
+pub struct LifecycleOutcome {
+    /// Problèmes relevés, vide si tout est conforme.
+    pub problems: Vec<String>,
+    pub births: u32,
+    pub deaths: u32,
+    pub cut: usize,
+}
+
+/// Cycle de vie des tissus sur GPU : une seule souche par organisme sur plusieurs ticks, liste libre cohérente
+/// après TICKS ticks de naissances et de morts, scalpel, réinitialisation appliquée sans tick.
+pub fn compare_tissue_lifecycle(gpu: &Gpu) -> Result<LifecycleOutcome, String> {
+    const TICKS: u32 = 120;
+    let n = SELF_TEST_SIZE;
+    let size = n as f32;
+    let mut out = LifecycleOutcome {
+        problems: Vec::new(),
+        births: 0,
+        deaths: 0,
+        cut: 0,
+    };
+    let mut world = tissue_world(gpu);
+    world.upload(&gpu.queue);
+    let trail = Trail::new(&gpu.device, n as u32);
+    let mut medium = Medium::new(&gpu.device, n as u32, &world, &trail);
+    let mut tissue = Tissue::new(&gpu.device, &world, &medium, &trail);
+    let count = 600;
+    let xs = noise(count, 71, size);
+    let ys = noise(count, 72, size);
+    let es = noise(count, 73, 1.0);
+    let rs = noise(count, 74, 0.9);
+    let cells: Vec<Cell> = (0..count)
+        .map(|i| Cell {
+            pos: [xs[i], ys[i]],
+            // Une moitié au seuil de division et nourrie, l'autre plus petite et affamée.
+            radius: if i % 2 == 0 {
+                DIVIDE_RADIUS
+            } else {
+                2.1 + rs[i]
+            },
+            energy: if i % 2 == 0 { 0.8 } else { 0.004 * es[i] },
+            kind: 1 + (i % 3) as u32,
+            organism: 1 + (i % 5) as u32,
+            signal: 0.0,
+        })
+        .collect();
+    let rngs: Vec<u32> = (0..count as u32).map(|i| i * 7 + 3).collect();
+    tissue.upload(&gpu.queue, &cells, &rngs);
+    let read_counters = |tissue: &Tissue| -> Result<[u32; 6], String> {
+        let c = read_buffer(gpu, &tissue.counters)?;
+        Ok(std::array::from_fn(|i| {
+            bytemuck::cast_slice::<u8, u32>(&c)[i]
+        }))
+    };
+    let organism = 40;
+    let mut first = true;
+    let mut births_seen = 0;
+    for tick in 0..TICKS {
+        {
+            let w = world.edit();
+            // Demande de souche maintenue 4 ticks pour le même organisme : une seule doit naître.
+            w.tissue_seed = u32::from(tick < 4);
+            w.tissue_organism = organism;
+            [w.stem_x, w.stem_y] = [64.0, 64.0];
+        }
+        world.upload(&gpu.queue);
+        let before = read_counters(&tissue)?;
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        if first {
+            medium.encode(&mut encoder, 0, None); // motif de chimie : toxine, gradient de A
+            first = false;
+        }
+        trail.clear_tissue(&mut encoder);
+        tissue.encode(&mut encoder, medium.current, None);
+        medium.encode(&mut encoder, TISSUE_SUBSTEPS, None);
+        gpu.queue.submit([encoder.finish()]);
+        let after = read_counters(&tissue)?;
+        births_seen += after[0].saturating_sub(before[0]);
+        // Après les 4 ticks de demande, avant toute division possible (il faut 50 ticks à la souche).
+        if tick == 5 {
+            let info = read_buffer(gpu, &tissue.info)?;
+            let info: &[[u32; 4]] = bytemuck::cast_slice(&info);
+            let stems = info
+                .iter()
+                .filter(|i| i[0] != FREE && i[1] == organism)
+                .count();
+            if stems != 1 {
+                out.problems.push(format!(
+                    "{stems} cellule(s) de l'organisme {organism}, attendu 1"
+                ));
+            }
+        }
+    }
+    let counters = read_counters(&tissue)?;
+    let info = read_buffer(gpu, &tissue.info)?;
+    let info: &[[u32; 4]] = bytemuck::cast_slice(&info);
+    let free = read_buffer(gpu, &tissue.free_list)?;
+    let free: &[u32] = bytemuck::cast_slice(&free);
+    let [alive, free_top, _, high_water, ..] = counters;
+    let live = info[..high_water as usize]
+        .iter()
+        .filter(|i| i[0] != FREE)
+        .count() as u32;
+    out.births = births_seen;
+    out.deaths = count as u32 + births_seen - alive;
+    if live != alive {
+        out.problems
+            .push(format!("alive {alive}, emplacements occupés {live}"));
+    }
+    if free_top + alive != CAPACITY {
+        out.problems
+            .push(format!("free_top {free_top} + alive {alive} != {CAPACITY}"));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for &slot in &free[..free_top as usize] {
+        if !seen.insert(slot) || info[slot as usize][0] != FREE {
+            out.problems.push(format!(
+                "liste libre : emplacement {slot} en double ou occupé"
+            ));
+            break;
+        }
+    }
+
+    // Scalpel : les cellules nettement dans le disque disparaissent, celles nettement dehors restent.
+    let body = read_buffer(gpu, &tissue.body)?;
+    let body: &[[f32; 4]] = bytemuck::cast_slice(&body);
+    let (center, radius) = ([40.0, 80.0], 15.0);
+    let dist = |i: usize| (body[i][0] - center[0]).hypot(body[i][1] - center[1]);
+    let occupied = |i: &usize| info[*i][0] != FREE;
+    let inside: Vec<usize> = (0..high_water as usize)
+        .filter(occupied)
+        .filter(|&i| dist(i) < radius - 1.0)
+        .collect();
+    let outside: Vec<usize> = (0..high_water as usize)
+        .filter(occupied)
+        .filter(|&i| dist(i) > radius + 1.0)
+        .collect();
+    {
+        let w = world.edit();
+        w.tissue_seed = 0;
+        w.brush_active = 1;
+        w.brush_mode = BrushMode::Eraser as u32;
+        [w.brush_x, w.brush_y, w.brush_radius] = [center[0], center[1], radius];
+    }
+    world.upload(&gpu.queue);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    tissue.encode_update_only(&mut encoder, medium.current);
+    gpu.queue.submit([encoder.finish()]);
+    let info = read_buffer(gpu, &tissue.info)?;
+    let info: &[[u32; 4]] = bytemuck::cast_slice(&info);
+    out.cut = inside.len();
+    if inside.is_empty() || inside.iter().any(|&i| info[i][0] != FREE) {
+        out.problems.push(format!(
+            "scalpel : {} cellule(s) dedans, pas toutes découpées",
+            inside.len()
+        ));
+    }
+    let wrongly_cut = outside.iter().filter(|&&i| info[i][0] == FREE).count();
+    // Dehors, seules la faim et la toxine tuent : une poignée au plus en un tick.
+    if wrongly_cut * 20 > outside.len() {
+        out.problems.push(format!(
+            "scalpel : {wrongly_cut} cellule(s) dehors supprimées"
+        ));
+    }
+
+    // Réinitialisation sans tick : la population et le dessin sont vides tout de suite.
+    tissue.reset();
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    tissue.encode_pending_reset(&mut encoder);
+    gpu.queue.submit([encoder.finish()]);
+    let counters = read_counters(&tissue)?;
+    let draw = read_buffer(gpu, &tissue.draw_args)?;
+    let instances = bytemuck::cast_slice::<u8, u32>(&draw)[1];
+    if counters[0] != 0 || counters[3] != 0 || instances != 0 {
+        out.problems.push(format!(
+            "réinitialisation : alive {}, high_water {}, instances {instances}",
+            counters[0], counters[3]
+        ));
+    }
+    Ok(out)
 }

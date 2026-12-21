@@ -25,7 +25,7 @@ use crate::render::post::{Bacilli, Microscope, Sources, optics};
 use crate::selftest_tissue::{
     MIN_DISK_PIXELS, MIN_PUSHED, REPULSION_COUNT, TISSUE_TEST_COUNT, TOLERANCE_DISKS,
     TOLERANCE_PUSH, TOLERANCE_TISSUE, compare_repulsion, compare_tissue_birth,
-    compare_tissue_disks, compare_tissue_tick,
+    compare_tissue_disks, compare_tissue_lifecycle, compare_tissue_tick,
 };
 use crate::sim::medium::gpu::{InitMode, Medium};
 use crate::sim::medium::gray_scott::{
@@ -479,7 +479,25 @@ fn run_inner() -> Result<bool, String> {
         disks.covered,
     );
 
+    let life = compare_tissue_lifecycle(&gpu)?;
+    let life_ok = life.problems.is_empty() && life.births > 0 && life.deaths > 0;
+    println!(
+        "[{}] tissus, cycle de vie (120 ticks, {} naissance(s), {} mort(s), {} cellule(s) découpée(s) au \
+         scalpel){}",
+        verdict(life_ok),
+        life.births,
+        life.deaths,
+        life.cut,
+        if life.problems.is_empty() {
+            " : une souche par organisme, liste libre cohérente, réinitialisation immédiate"
+                .to_string()
+        } else {
+            format!(" : {}", life.problems.join(" ; "))
+        },
+    );
+
     let passed = bacilli_ok
+        && life_ok
         && disks_ok
         && tissue_ok
         && tissue_birth_ok

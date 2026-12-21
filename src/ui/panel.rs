@@ -582,6 +582,8 @@ pub fn show(
             ] {
                 changed |= slider(ui, value, range, h, Some(decimals));
             }
+            // Seuils jamais inversés (le preset refuse aussi ce cas) : le seuil bas suit le haut.
+            s.tissue_low = s.tissue_low.min(s.tissue_high);
             ui.label(format!("cellules : {}", stats.tissue_alive));
             if stats.tissue_alive >= TISSUE_CAPACITY {
                 ui.label("capacité atteinte : plus aucune division");

@@ -101,9 +101,10 @@ pub struct WorldParams {
     pub tissue_low: f32,
     pub tissue_high: f32,
     pub tissue_upkeep: f32,
-    /// Remplissage : la taille reste un multiple de 16 octets.
-    pub pad0: u32,
-    pub pad1: u32,
+    /// Point cliqué avec le pinceau « cellule souche » (cellules) : la souche y naît, même si le curseur a
+    /// bougé avant le tick qui la pose.
+    pub stem_x: f32,
+    pub stem_y: f32,
 }
 
 impl WorldParams {

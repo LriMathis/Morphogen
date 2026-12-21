@@ -212,6 +212,26 @@ impl Tissue {
         }
     }
 
+    /// Réinitialisation demandée, appliquée tout de suite, même en pause ou tissus arrêtés : la population
+    /// et les arguments du dessin sont vides dès la frame qui suit le clic.
+    pub fn encode_pending_reset(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        if !self.pending_reset {
+            return;
+        }
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("tissue-reset"),
+            timestamp_writes: None,
+        });
+        // Le reset n'échantillonne pas le milieu : n'importe quelle texture d'état convient.
+        pass.set_bind_group(0, &self.sim_groups[0], &[]);
+        pass.set_pipeline(&self.reset_pipeline);
+        pass.dispatch_workgroups(CAPACITY.div_ceil(UPDATE_WORKGROUP), 1, 1);
+        pass.set_bind_group(0, &self.args_group, &[]);
+        pass.set_pipeline(&self.args_update);
+        pass.dispatch_workgroups(1, 1, 1);
+        self.pending_reset = false;
+    }
+
     /// Vide la population au prochain `encode`.
     pub fn reset(&mut self) {
         self.pending_reset = true;

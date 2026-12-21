@@ -318,10 +318,10 @@ fn tissue_birth(@builtin(global_invocation_id) gid: vec3u) {
   if (j - divisions >= counters.seed_now) { return; }
   let slot = pop_free();
   if (slot == CAPACITY) { return; }
-  // = stem : cellule souche sous le pinceau.
-  let pos = vec2f(wrapf(world.brush_x, sz), wrapf(world.brush_y, sz));
+  // = stem : cellule souche au point cliqué.
+  let pos = vec2f(wrapf(world.stem_x, sz), wrapf(world.stem_y, sz));
   body[slot] = vec4f(pos, STEM_RADIUS, ENERGY_MAX);
-  info[slot] = vec4u(STEM, world.tissue_organism, world.tissue_organism * 2654435761u ^ slot * 374761393u, 0u);
+  info[slot] = vec4u(STEM, world.tissue_organism, (world.tissue_organism * 2654435761u) ^ (slot * 374761393u), 0u);
   atomicAdd(&counters.alive, 1u);
   atomicMax(&counters.high_water, slot + 1u);
 }

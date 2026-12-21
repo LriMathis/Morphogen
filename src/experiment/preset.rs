@@ -189,6 +189,14 @@ pub fn from_text(text: &str) -> Result<(Settings, Vec<String>), String> {
     if !format_seen {
         return Err(format!("fichier vide : « format = {FORMAT} » attendu"));
     }
+    // Seuils inversés : `kind_for` ne donnerait plus jamais de tige (deux types seulement).
+    if s.tissue_low > s.tissue_high {
+        return Err(format!(
+            "tissue_low ({}) supérieur à tissue_high ({}) : le seuil bord / tige doit rester sous le seuil \
+             tige / cœur",
+            s.tissue_low, s.tissue_high
+        ));
+    }
     Ok((s, warnings))
 }
 
@@ -418,6 +426,15 @@ mod tests {
                 .any(|w| w.contains("ligne 3") && w.contains('f')),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn seuils_des_tissus_inverses_refuses() {
+        let text = "format = morphogen-1\ntissue_low = 0.08\ntissue_high = 0.02\n";
+        let err = from_text(text).unwrap_err();
+        assert!(err.contains("tissue_low"), "{err}");
+        let equal = "format = morphogen-1\ntissue_low = 0.01\ntissue_high = 0.01\n";
+        assert!(from_text(equal).is_ok());
     }
 
     #[test]

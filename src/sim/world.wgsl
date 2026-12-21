@@ -61,8 +61,8 @@ struct World {
   tissue_low: f32,
   tissue_high: f32,
   tissue_upkeep: f32,
-  pad0: u32,
-  pad1: u32,
+  stem_x: f32,
+  stem_y: f32,
 };
 
 @group(0) @binding(0) var<uniform> world: World;
